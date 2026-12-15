@@ -15,6 +15,11 @@ class CachedAPIClient: APIClientProtocol {
     // Cache for storing responses with timestamps
     private var cache: [CacheKey: CacheEntry] = [:]
 
+    // Monotonic invalidation generation per VIN so an in-flight status fetch
+    // started before a command or forced refresh cannot overwrite the cache
+    // with stale pre-command data.
+    private var statusCacheGeneration: [String: Int] = [:]
+
     // Track ongoing requests to prevent duplicates - using a protocol-based approach
     private var ongoingRequests: [RequestKey: any OngoingRequest] = [:]
 
@@ -117,7 +122,7 @@ class CachedAPIClient: APIClientProtocol {
         authToken: AuthToken,
         cached: Bool
     ) async throws -> VehicleStatus {
-        let requestKey = RequestKey.fetchVehicleStatus(vin: vehicle.vin)
+        let requestKey = RequestKey.fetchVehicleStatus(vin: vehicle.vin, cached: cached)
         let cacheKey = CacheKey.fetchVehicleStatus(vin: vehicle.vin)
 
         // When the caller explicitly requests a real-time status (manual sync,
@@ -125,7 +130,7 @@ class CachedAPIClient: APIClientProtocol {
         // a recent widget refresh would swallow the user's request — and
         // invalidate any stale entry so later callers also see fresh data.
         if !cached {
-            cache.removeValue(forKey: cacheKey)
+            invalidateStatusCache(for: vehicle.vin)
         }
 
         // Check if we have a cached response that's still valid
@@ -137,17 +142,23 @@ class CachedAPIClient: APIClientProtocol {
             return cachedStatus
         }
 
-        // Check if there's already an ongoing request of this type. We still
-        // coalesce in-flight real-time requests: if two force-refresh taps
-        // fire, the second awaits the first rather than double-polling the
-        // vehicle modem.
-        if let ongoingRequest = ongoingRequests[requestKey] {
+        // Check if there's already an ongoing request we can join. A real-time
+        // (`cached: false`) request must NEVER coalesce onto an in-flight cached
+        // request (BetterBlue#132), whereas a cached caller can happily reuse an
+        // in-flight real-time request for the same VIN.
+        let matchingOngoing = ongoingRequests[requestKey]
+            ?? (cached ? ongoingRequests[.fetchVehicleStatus(vin: vehicle.vin, cached: false)] : nil)
+        if let ongoingRequest = matchingOngoing {
             BBLogger.debug(.api, "CachedAPIClient:Waiting for ongoing fetchVehicleStatus request for VIN: \(vehicle.vin)")
             guard let vehicleStatus = try await ongoingRequest.waitForCompletion() as? VehicleStatus else {
                 throw APIError.logError("Error retrieving vehicles from ongoing request")
             }
             return vehicleStatus
         }
+
+        // Capture generation before awaiting so a concurrent command or
+        // invalidation prevents this fetch from writing stale status into cache.
+        let generationAtStart = statusCacheGeneration[vehicle.vin, default: 0]
 
         // Create new request task
         let task = Task<VehicleStatus, any Error> {
@@ -165,8 +176,10 @@ class CachedAPIClient: APIClientProtocol {
                 cached: cached
             )
 
-            // Cache successful response
-            cache[cacheKey] = CacheEntry(response: result, timestamp: Date())
+            // Cache successful response only if no invalidation occurred in flight
+            if statusCacheGeneration[vehicle.vin, default: 0] == generationAtStart {
+                cache[cacheKey] = CacheEntry(response: result, timestamp: Date())
+            }
 
             return result
         }
@@ -258,8 +271,25 @@ class CachedAPIClient: APIClientProtocol {
         underlyingClient.optionalFeaturesSupported()
     }
 
+    func sendMFACode(xid: String, otpKey: String, method: MFAMethod) async throws {
+        try await underlyingClient.sendMFACode(xid: xid, otpKey: otpKey, method: method)
+    }
+
+    func verifyMFACode(
+        xid: String,
+        otpKey: String,
+        code: String
+    ) async throws -> (rememberMeToken: String, sid: String) {
+        try await underlyingClient.verifyMFACode(xid: xid, otpKey: otpKey, code: code)
+    }
+
+    func completeMFALogin(sid: String, rmToken: String) async throws -> AuthToken {
+        try await underlyingClient.completeMFALogin(sid: sid, rmToken: rmToken)
+    }
+
     /// Invalidates the cached status for a specific vehicle
     func invalidateStatusCache(for vin: String) {
+        statusCacheGeneration[vin, default: 0] += 1
         let cacheKey = CacheKey.fetchVehicleStatus(vin: vin)
         if cache.removeValue(forKey: cacheKey) != nil {
             BBLogger.debug(.api, "CachedAPIClient:Invalidated status cache for VIN: \(vin)")
@@ -269,6 +299,9 @@ class CachedAPIClient: APIClientProtocol {
     // MARK: - Cache Management
 
     func clearCache() {
+        for vin in statusCacheGeneration.keys {
+            statusCacheGeneration[vin, default: 0] += 1
+        }
         cache.removeAll()
         BBLogger.debug(.api, "CachedAPIClient:Cache cleared")
     }
@@ -331,7 +364,7 @@ private enum CacheKey: Hashable {
 private enum RequestKey: Hashable {
     case login
     case fetchVehicles
-    case fetchVehicleStatus(vin: String)
+    case fetchVehicleStatus(vin: String, cached: Bool)
     case sendCommand(vin: String, command: String)
 }
 

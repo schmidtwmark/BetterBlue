@@ -28,12 +28,26 @@ const { execFileSync } = require('child_process');
 
 function parseArgs(argv) {
   const args = { stage: 'dev', days: 30 };
+  const requireValue = (flag, idx) => {
+    if (idx + 1 >= argv.length || argv[idx + 1].startsWith('--')) {
+      console.error(`Missing value for ${flag}`);
+      process.exit(2);
+    }
+    return argv[idx + 1];
+  };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--help' || a === '-h') { args.help = true; }
-    else if (a === '--stage') { args.stage = argv[++i]; }
-    else if (a === '--days') { args.days = parseInt(argv[++i], 10); }
-    else if (a === '--region') { args.region = argv[++i]; }
+    else if (a === '--stage') { args.stage = requireValue(a, i++); }
+    else if (a === '--days') {
+      const parsed = parseInt(requireValue(a, i++), 10);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        console.error('--days must be a positive integer');
+        process.exit(2);
+      }
+      args.days = parsed;
+    }
+    else if (a === '--region') { args.region = requireValue(a, i++); }
     else { console.error(`Unknown arg: ${a}`); process.exit(2); }
   }
   return args;
@@ -62,6 +76,10 @@ const FUNCTIONS = {
   register: `betterblue-live-activity-${STAGE}-registerWakeUp`,
   unregister: `betterblue-live-activity-${STAGE}-unregisterWakeUp`,
   send: `betterblue-live-activity-${STAGE}-sendWakeUps`,
+  registerNightly: `betterblue-live-activity-${STAGE}-registerNightly`,
+  unregisterNightly: `betterblue-live-activity-${STAGE}-unregisterNightly`,
+  ackNightly: `betterblue-live-activity-${STAGE}-ackNightly`,
+  startLiveActivity: `betterblue-live-activity-${STAGE}-startLiveActivity`,
 };
 
 // ---------------------------------------------------------------------------
@@ -159,9 +177,9 @@ function reportActive() {
   try {
     let lastKey;
     do {
-      const args = ['dynamodb', 'scan', '--table-name', TABLE_NAME];
+      const args = ['dynamodb', 'scan', '--table-name', TABLE_NAME, '--no-paginate'];
       if (lastKey) {
-        args.push('--starting-token', JSON.stringify(lastKey));
+        args.push('--exclusive-start-key', JSON.stringify(lastKey));
       }
       const page = aws(args);
       items = items.concat(page.Items || []);
@@ -201,13 +219,22 @@ function reportActive() {
   }, {});
 
   // Age buckets
-  const buckets = { '<5m': 0, '5–30m': 0, '30m–2h': 0, '2–8h': 0 };
+  const buckets = { waiting: 0, '<5m': 0, '5–30m': 0, '30m–2h': 0, '2–8h': 0, '>8h': 0, unknown: 0 };
   for (const r of active) {
+    if (!Number.isFinite(r.startTime)) {
+      buckets.unknown++;
+      continue;
+    }
+    if (Number.isFinite(r.startAt) && r.startAt > now) {
+      buckets.waiting++;
+      continue;
+    }
     const ageMin = (now - r.startTime) / 60000;
     if (ageMin < 5) buckets['<5m']++;
     else if (ageMin < 30) buckets['5–30m']++;
     else if (ageMin < 120) buckets['30m–2h']++;
-    else buckets['2–8h']++;
+    else if (ageMin <= 480) buckets['2–8h']++;
+    else buckets['>8h']++;
   }
 
   // Wakeup count distribution
@@ -286,6 +313,10 @@ function reportLambdaMetrics() {
     register: 'Sessions started   (registerWakeUp)',
     unregister: 'Sessions ended     (unregisterWakeUp)',
     send: 'Wakeup runs        (sendWakeUps × 1/min)',
+    registerNightly: 'Nightly registered (registerNightly)',
+    unregisterNightly: 'Nightly removed    (unregisterNightly)',
+    ackNightly: 'Nightly acks       (ackNightly)',
+    startLiveActivity: 'Push-to-start      (startLiveActivity)',
   };
 
   for (const [key, fnName] of Object.entries(FUNCTIONS)) {

@@ -627,22 +627,23 @@ struct VehicleEntity: AppEntity {
         let resolvedEV: (text: String?, value: Double?, percent: Double?) = {
             guard bbVehicle.fuelType.hasElectricCapability,
                   bbVehicle.modelContext != nil,
-                  let ev = bbVehicle.evStatus,
-                  ev.evRange.range.length > 0 else {
+                  let ev = bbVehicle.evStatus else {
                 return (nil, nil, nil)
             }
-            let value = ev.evRange.range.units.convert(ev.evRange.range.length, to: unit)
-            let text = ev.evRange.range.units.format(ev.evRange.range.length, to: unit)
+            let hasRange = ev.evRange.range.length > 0
+            let value = hasRange ? ev.evRange.range.units.convert(ev.evRange.range.length, to: unit) : nil
+            let text = hasRange ? ev.evRange.range.units.format(ev.evRange.range.length, to: unit) : nil
             return (text, value, ev.evRange.percentage)
         }()
         let resolvedGas: (text: String?, value: Double?, percent: Double?) = {
-            guard bbVehicle.modelContext != nil,
-                  let gas = bbVehicle.gasRange,
-                  gas.range.length > 0 else {
+            guard bbVehicle.fuelType != .electric,
+                  bbVehicle.modelContext != nil,
+                  let gas = bbVehicle.gasRange else {
                 return (nil, nil, nil)
             }
-            let value = gas.range.units.convert(gas.range.length, to: unit)
-            let text = gas.range.units.format(gas.range.length, to: unit)
+            let hasRange = gas.range.length > 0
+            let value = hasRange ? gas.range.units.convert(gas.range.length, to: unit) : nil
+            let text = hasRange ? gas.range.units.format(gas.range.length, to: unit) : nil
             return (text, value, gas.percentage)
         }()
 
@@ -725,7 +726,7 @@ struct VehicleQuery: EntityQuery {
     ) async throws -> [VehicleEntity] {
         let presets = try await ClimatePresetEntity.defaultQuery.suggestedEntities()
         return try await MainActor.run {
-            let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+            let modelContainer = try sharedBackgroundModelContainer()
             let context = ModelContext(modelContainer)
 
             let vehicles = try context.fetch(FetchDescriptor<BBVehicle>())
@@ -733,7 +734,7 @@ struct VehicleQuery: EntityQuery {
             let unit = AppSettings.liveDistanceUnit()
 
             return vehicles
-                .filter { identifiers.contains($0.id) }
+                .filter { identifiers.contains($0.id) && $0.account != nil }
                 .map { VehicleEntity(from: $0, with: unit, allPresets: presets) }
         }
     }
@@ -741,7 +742,7 @@ struct VehicleQuery: EntityQuery {
     func suggestedEntities() async throws -> [VehicleEntity] {
         let presets = try await ClimatePresetEntity.defaultQuery.suggestedEntities()
         return try await MainActor.run {
-            let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+            let modelContainer = try sharedBackgroundModelContainer()
             let context = ModelContext(modelContainer)
 
             let descriptor = FetchDescriptor<BBVehicle>(
@@ -749,7 +750,7 @@ struct VehicleQuery: EntityQuery {
                 sortBy: [SortDescriptor(\.sortOrder)],
             )
 
-            let vehicles = try context.fetch(descriptor)
+            let vehicles = try context.fetch(descriptor).filter { $0.account != nil }
             let unit = AppSettings.liveDistanceUnit()
 
             return vehicles.map { VehicleEntity(from: $0, with: unit, allPresets: presets) }

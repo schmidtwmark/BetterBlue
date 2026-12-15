@@ -38,9 +38,10 @@ struct VehicleTimelineProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: VehicleWidgetIntent, in _: Context) async -> Timeline<VehicleWidgetEntry> {
         let currentDate = Date()
-        let refreshInterval = await MainActor.run {
-            AppSettings.shared.widgetRefreshInterval.timeInterval
-        }
+        // Use the live App Group UserDefaults read rather than `AppSettings.shared`
+        // so interval changes made in the main app are picked up by an already-warm
+        // widget extension process (BetterBlue#137).
+        let refreshInterval = AppSettings.liveWidgetRefreshInterval().timeInterval
 
         // Try to refresh vehicle data
         let updatedVehicle = await refreshVehicleData(for: configuration)
@@ -82,13 +83,10 @@ struct VehicleTimelineProvider: AppIntentTimelineProvider {
         let allPresets = (try? await ClimatePresetEntity.defaultQuery.suggestedEntities()) ?? []
 
         do {
-            let modelContainer = try createSharedModelContainer(enableCloudKit: false)
-
-            // Configure the HTTP log sink manager for widget — must
-            // share the same container so log writes land in the
-            // right store. Done once before the per-call scope opens.
-            await MainActor.run {
-                HTTPLogSinkManager.shared.configure(with: modelContainer, deviceType: .widget)
+            let modelContainer = try await MainActor.run {
+                let container = try sharedBackgroundModelContainer()
+                HTTPLogSinkManager.shared.configure(with: container, deviceType: .widget)
+                return container
             }
 
             return try await refreshEntity(
@@ -100,12 +98,11 @@ struct VehicleTimelineProvider: AppIntentTimelineProvider {
         } catch {
             BBLogger.error(.app, "Widget: Failed to refresh vehicle data: \(error)")
 
-            // Fall back to cached data with a fresh container so the
-            // failed one's open transactions (if any) are torn down.
             do {
-                let modelContainer = try createSharedModelContainer(enableCloudKit: false)
-                await MainActor.run {
-                    HTTPLogSinkManager.shared.configure(with: modelContainer, deviceType: .widget)
+                let modelContainer = try await MainActor.run {
+                    let container = try sharedBackgroundModelContainer()
+                    HTTPLogSinkManager.shared.configure(with: container, deviceType: .widget)
+                    return container
                 }
                 return cachedEntity(
                     for: configuration,
@@ -203,14 +200,15 @@ struct VehicleTimelineProvider: AppIntentTimelineProvider {
     ) -> BBVehicle? {
         do {
             if let configVehicle = configuration.vehicle {
-                let vehicles = try context.fetch(FetchDescriptor<BBVehicle>())
-                return vehicles.first { $0.vin == configVehicle.vin }
+                let vehicles = try context.fetch(FetchDescriptor<BBVehicle>(sortBy: [SortDescriptor(\.sortOrder)]))
+                return vehicles.first { $0.vin == configVehicle.vin && $0.account != nil && !$0.isHidden }
+                    ?? vehicles.first { $0.vin == configVehicle.vin && $0.account != nil }
             } else {
                 let descriptor = FetchDescriptor<BBVehicle>(
                     predicate: #Predicate { !$0.isHidden },
                     sortBy: [SortDescriptor(\.sortOrder)]
                 )
-                return try context.fetch(descriptor).first
+                return try context.fetch(descriptor).first { $0.account != nil }
             }
         } catch {
             BBLogger.error(.app, "Widget: Failed to fetch vehicles from context: \(error)")

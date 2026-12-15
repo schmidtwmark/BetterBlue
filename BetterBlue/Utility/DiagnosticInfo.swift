@@ -235,16 +235,18 @@ struct DiagnosticInfo {
             if let scanned = byteScanApsEnvironment(in: data) { return scanned }
         }
 
-        // Fallback: scan every file at the bundle root. The
-        // provisioning profile sometimes ships under a different
-        // name on re-signed bundles.
+        // Fallback: scan only provisioning profile files at the bundle root
+        // (never the app executable or asset catalogs, which are large and
+        // contain this file's own string literals).
         let bundleRoot = URL(fileURLWithPath: Bundle.main.bundlePath)
         if let contents = try? FileManager.default.contentsOfDirectory(
             at: bundleRoot,
             includingPropertiesForKeys: nil
         ) {
             for fileURL in contents {
-                guard fileURL.lastPathComponent != primaryURL.lastPathComponent,
+                let ext = fileURL.pathExtension.lowercased()
+                guard (ext == "mobileprovision" || ext == "provisionprofile"),
+                      fileURL.lastPathComponent != primaryURL.lastPathComponent,
                       let data = try? Data(contentsOf: fileURL),
                       let scanned = byteScanApsEnvironment(in: data) else { continue }
                 return scanned
@@ -263,7 +265,7 @@ struct DiagnosticInfo {
         ]
         for candidate in candidates {
             guard let start = data.range(of: candidate.start),
-                  let end = data.range(of: candidate.end) else { continue }
+                  let end = data.range(of: candidate.end, in: start.upperBound..<data.endIndex) else { continue }
             let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
             if let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
                     as? [String: Any],
@@ -370,7 +372,7 @@ struct DiagnosticInfo {
             output += "• Account: \(check.accountStatus)\n"
             output += "• Container Reachable: \(check.containerHostReachable ? "✅" : "❌")\n"
             if let userRecordName = check.userRecordName {
-                output += "• User Record: \(userRecordName)\n"
+                output += "• User Record: \(userRecordName.prefix(8))...\n"
             }
             if let error = check.error {
                 output += "• Error: \(error)\n"
@@ -381,7 +383,8 @@ struct DiagnosticInfo {
         if !accounts.isEmpty {
             output += "\nAccounts:\n"
             for account in accounts {
-                output += "• \(account.username) (\(account.brand))\n"
+                let maskedUser = Self.maskUsername(account.username)
+                output += "• \(maskedUser) (\(account.brand))\n"
                 output += "  ID: \(account.id.uuidString.prefix(8))...\n"
                 output += "  Vehicles: \(account.vehicleCount)\n"
                 output += "\n"
@@ -391,7 +394,10 @@ struct DiagnosticInfo {
         if !vehicles.isEmpty {
             output += "\nVehicles:\n"
             for vehicle in vehicles {
-                output += "• \(vehicle.displayName) (\(vehicle.vin))\n"
+                let maskedVIN = vehicle.vin.count == 17
+                    ? "\(vehicle.vin.prefix(3))**********\(vehicle.vin.suffix(4))"
+                    : "[REDACTED]"
+                output += "• \(vehicle.displayName) (\(maskedVIN))\n"
                 output += "  ID: \(vehicle.id.uuidString.prefix(8))...\n"
                 output += "  Account: \(vehicle.accountId.uuidString.prefix(8))...\n"
                 output += "  Hidden: \(vehicle.isHidden ? "Yes" : "No")\n"
@@ -412,6 +418,15 @@ struct DiagnosticInfo {
         }
 
         return output
+    }
+
+    private static func maskUsername(_ username: String) -> String {
+        guard let atIndex = username.firstIndex(of: "@"),
+              let firstChar = username.first,
+              let lastDot = username[atIndex...].lastIndex(of: ".") else {
+            return "[REDACTED]"
+        }
+        return "\(firstChar)***@***\(username[lastDot...])"
     }
 }
 

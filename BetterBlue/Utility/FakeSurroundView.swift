@@ -115,6 +115,7 @@ final class FakeSurroundViewStore {
     func reset(vin: String) {
         captures[vin] = nil
         pendingSince[vin] = nil
+        stalledVins.remove(vin)
     }
 
     private func settlePendingCapture(vin: String) {

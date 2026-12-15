@@ -34,12 +34,7 @@ struct ClimatePresetQuery: EntityQuery {
     /// Falls back to any preset of the primary vehicle, then to the
     /// first preset overall.
     func defaultResult() async -> ClimatePresetEntity? {
-        let all = await ClimatePresetFetcher.fetchAllPresets()
-        guard let primaryVin = await ClimatePresetFetcher.primaryVehicleVin() else {
-            return all.first(where: \.isSelected) ?? all.first
-        }
-        let forVehicle = all.filter { $0.vehicleVin == primaryVin }
-        return forVehicle.first(where: \.isSelected) ?? forVehicle.first ?? all.first
+        await ClimatePresetFetcher.fetchDefaultPreset()
     }
 }
 
@@ -49,29 +44,38 @@ private struct ClimatePresetFetcher {
         return fetchPresets(withIDs: nil)
     }
 
-    /// VIN of the user's primary vehicle — first non-hidden by sort
-    /// order, mirroring `VehicleQuery.defaultResult()` (which lives in
-    /// the widget target and isn't visible from the main app target).
-    static func primaryVehicleVin() -> String? {
+    static func fetchDefaultPreset() -> ClimatePresetEntity? {
         do {
-            let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+            let modelContainer = try sharedBackgroundModelContainer()
             let context = ModelContext(modelContainer)
+            let all = try fetchPresets(withIDs: nil, in: context)
             let descriptor = FetchDescriptor<BBVehicle>(
                 predicate: #Predicate { !$0.isHidden },
                 sortBy: [SortDescriptor(\.sortOrder)]
             )
-            return try context.fetch(descriptor).first { $0.account != nil }?.vin
+            guard let primaryVin = try context.fetch(descriptor).first(where: { $0.account != nil })?.vin else {
+                return all.first(where: \.isSelected) ?? all.first
+            }
+            let forVehicle = all.filter { $0.vehicleVin == primaryVin }
+            return forVehicle.first(where: \.isSelected) ?? forVehicle.first ?? all.first
         } catch {
-            BBLogger.error(.app, "Failed to fetch primary vehicle: \(error)")
+            BBLogger.error(.app, "Failed to fetch default preset: \(error)")
             return nil
         }
     }
 
     static func fetchPresets(withIDs ids: [UUID]?) -> [ClimatePresetEntity] {
         do {
-            let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+            let modelContainer = try sharedBackgroundModelContainer()
             let context = ModelContext(modelContainer)
+            return try fetchPresets(withIDs: ids, in: context)
+        } catch {
+            BBLogger.error(.app, "Failed to fetch presets: \(error)")
+            return []
+        }
+    }
 
+    static func fetchPresets(withIDs ids: [UUID]?, in context: ModelContext) throws -> [ClimatePresetEntity] {
             // Fetch all presets directly (like @Query does)
             let presetDescriptor = FetchDescriptor<ClimatePreset>(sortBy: [SortDescriptor(\.sortOrder)])
             let allPresets = try context.fetch(presetDescriptor)
@@ -85,15 +89,6 @@ private struct ClimatePresetFetcher {
             // Track which vehicles have presets
             var vehiclesWithPresets = Set<UUID>()
 
-            // Process actual presets.
-            // Skip any preset whose vehicle is orphaned (no parent account) —
-            // those are zombies left over from a prior cascade delete that
-            // didn't finish and we don't want Siri/widget pickers to surface
-            // them. They'll be purged on the next app launch by
-            // `cleanupOrphanedVehicles()`.
-            // Hidden vehicles are left out of suggestions too, but still
-            // resolve by id so a shortcut configured before the vehicle
-            // was hidden keeps working.
             let suggesting = ids == nil
             for preset in allPresets {
                 guard let vehicle = preset.vehicle, vehicle.account != nil else { continue }
@@ -129,10 +124,6 @@ private struct ClimatePresetFetcher {
             }
 
             return entities
-        } catch {
-            BBLogger.error(.app, "Failed to fetch presets: \(error)")
-            return []
-        }
     }
 
     // Helper to resolve just the vehicle VIN from a preset ID (which might be a vehicle ID for default)

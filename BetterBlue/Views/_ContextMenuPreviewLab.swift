@@ -15,6 +15,7 @@
 //  fixed.
 //
 
+#if DEBUG
 import SwiftUI
 
 private struct SampleMenu: View {
@@ -555,3 +556,4 @@ private struct W7_GlassEffectUnionBefore: View {
         .padding()
     }
 }
+#endif

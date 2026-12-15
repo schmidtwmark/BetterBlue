@@ -9,7 +9,7 @@ custom:
 
 provider:
   name: aws
-  runtime: nodejs18.x
+  runtime: nodejs22.x
   region: us-east-1
   stage: ${opt:stage, 'dev'}
   environment:
@@ -19,7 +19,7 @@ provider:
     APNS_TEAM_ID: ${env:APNS_TEAM_ID, 'C2UW47HS8X'}
     APNS_BUNDLE_ID: ${env:APNS_BUNDLE_ID, 'com.markschmidt.BetterBlue'}
     APNS_ENVIRONMENT: ${self:custom.apnsEnvironment.${opt:stage, 'dev'}, 'development'}
-    APNS_KEY: ${ssm:/betterblue/apns-key}  # Stored in AWS SSM Parameter Store
+    APNS_KEY_SSM_PARAM: /betterblue/apns-key  # Loaded at runtime by APNs-sending Lambdas
   iam:
     role:
       statements:
@@ -30,9 +30,13 @@ provider:
             - dynamodb:UpdateItem
             - dynamodb:DeleteItem
             - dynamodb:Scan
-            - dynamodb:Query
           Resource:
             - Fn::GetAtt: [WakeUpTable, Arn]
+        - Effect: Allow
+          Action:
+            - ssm:GetParameter
+          Resource:
+            - Fn::Sub: arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/betterblue/apns-key
   # Fix for API Gateway CloudWatch role issue
   logs:
     restApi: false

@@ -63,7 +63,7 @@ struct WatchComplicationProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<WatchComplicationEntry>) -> Void) {
         Task { @MainActor in
             let entry = await fetchEntry()
-            let nextUpdate = Calendar.current.date(byAdding: .minute, value: 15, to: Date())!
+            let nextUpdate = Date().addingTimeInterval(15 * 60)
             let timeline = Timeline(entries: [entry], policy: .after(nextUpdate))
             completion(timeline)
         }
@@ -72,7 +72,7 @@ struct WatchComplicationProvider: TimelineProvider {
     @MainActor
     private func fetchEntry() async -> WatchComplicationEntry {
         do {
-            let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+            let modelContainer = try sharedBackgroundModelContainer()
             return try Self.entry(in: ModelContext(modelContainer))
         } catch {
             BBLogger.error(.app, "WatchComplicationProvider: \(error)")
@@ -88,7 +88,7 @@ struct WatchComplicationProvider: TimelineProvider {
         let vehicles = try context.fetch(FetchDescriptor<BBVehicle>(
             predicate: #Predicate { !$0.isHidden },
             sortBy: [SortDescriptor(\.sortOrder)]
-        ))
+        )).filter { $0.account != nil }
 
         // The watch app's Settings can pin the complication to a
         // specific vehicle; otherwise the first visible one. Live
@@ -142,6 +142,7 @@ struct VehicleStatusComplication: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: WatchComplicationProvider()) { entry in
             VehicleStatusComplicationView(entry: entry)
+                .containerBackground(for: .widget) { Color.clear }
         }
         .configurationDisplayName("BetterBlue")
         .description("View vehicle battery and range")

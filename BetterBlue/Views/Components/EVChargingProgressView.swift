@@ -93,7 +93,7 @@ struct EVChargingProgressView: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             // x of the charge-limit line, when a sub-100% limit is set.
-            let limitX: CGFloat? = targetSOC.flatMap { $0 < 100 ? width * ($0 / 100.0) : nil }
+            let limitX: CGFloat? = targetSOC.flatMap { ($0 > 0 && $0 < 100) ? width * ($0 / 100.0) : nil }
 
             ZStack(alignment: .leading) {
                 // Track, a hatch over the won't-fill region beyond the
@@ -167,7 +167,7 @@ struct EVChargingProgressView: View {
                 Capsule()
                     .fill(Color.gray.opacity(0.5))
                     .frame(
-                        width: geometry.size.width * (Double(batteryPercentage) / 100.0),
+                        width: fillWidth(geometry.size.width),
                         height: 6
                     )
             }

@@ -188,7 +188,7 @@ struct VehicleStatusColumn: View {
         GeometryReader { geo in
             let width = geo.size.width
             let limitX: CGFloat? = data.targetStateOfCharge
-                .flatMap { $0 < 100 ? width * (Double($0) / 100.0) : nil }
+                .flatMap { ($0 > 0 && $0 < 100) ? width * (Double($0) / 100.0) : nil }
 
             ZStack(alignment: .leading) {
                 // Track, a hatch over the won't-fill region beyond the

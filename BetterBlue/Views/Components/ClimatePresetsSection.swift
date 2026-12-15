@@ -8,6 +8,7 @@
 import BetterBlueKit
 import SwiftData
 import SwiftUI
+import WidgetKit
 
 struct ClimatePresetsSection: View {
     let bbVehicle: BBVehicle
@@ -83,22 +84,28 @@ struct ClimatePresetsSection: View {
     }
 
     private func deletePresets(offsets: IndexSet) {
-        guard vehiclePresets.count > 1 else { return }
+        // Keep at least one preset on the vehicle
+        guard vehiclePresets.count - offsets.count >= 1 else { return }
+
+        let deletedIDs = Set(offsets.map { vehiclePresets[$0].id })
+        var needsReselection = false
 
         for index in offsets {
             let preset = vehiclePresets[index]
-            let wasSelected = preset.isSelected
-
-            modelContext.delete(preset)
-
-            if wasSelected {
-                let remainingPresets = vehiclePresets.filter { $0.id != preset.id }
-                remainingPresets.first?.isSelected = true
+            if preset.isSelected {
+                needsReselection = true
             }
+            modelContext.delete(preset)
+        }
+
+        if needsReselection {
+            let remainingPresets = vehiclePresets.filter { !deletedIDs.contains($0.id) }
+            remainingPresets.first?.isSelected = true
         }
 
         do {
             try modelContext.save()
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             BBLogger.error(.app, "ClimatePresetsSection: Failed to delete preset: \(error)")
         }

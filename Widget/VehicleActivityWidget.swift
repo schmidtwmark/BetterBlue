@@ -44,7 +44,7 @@ struct VehicleActivityWidget: Widget {
                     } else if context.state.activityType == .climate,
                               context.state.status.climateStatus.temperature.isPlausibleForDisplay {
                         let temp = context.state.status.climateStatus.temperature
-                        Text("\(Int(temp.value))\(temp.units.symbol)")
+                        Text(temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()))
                             .font(.headline)
                             .fontWeight(.semibold)
                             .padding(.trailing, 8)
@@ -95,7 +95,10 @@ struct VehicleActivityWidget: Widget {
                 } else if context.state.activityType == .climate,
                           context.state.status.climateStatus.temperature.isPlausibleForDisplay {
                     let temp = context.state.status.climateStatus.temperature
-                    CompactIslandText(text: "\(Int(temp.value))\(temp.units.symbol)", cameraEdge: .leading)
+                    CompactIslandText(
+                        text: temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()),
+                        cameraEdge: .leading
+                    )
                 } else if ChargingDisplay(context: context).phase == .placeholder {
                     CompactIslandText(text: "…", cameraEdge: .leading)
                 } else {
@@ -491,7 +494,8 @@ struct DynamicIslandExpandedContentView: View {
 
                 // Stop button (only for climate and debug, not charging)
                 if context.state.activityType != .charging {
-                    Button(intent: StopLiveActivityIntent(vin: context.attributes.vin, activityType: context.state.activityType)) {
+                    let vin = context.attributes.vin.isEmpty ? context.state.status.vin : context.attributes.vin
+                    Button(intent: StopLiveActivityIntent(vin: vin, activityType: context.state.activityType)) {
                         Image(systemName: context.state.activityType == .climate ? "power" : "stop.fill")
                             .font(.caption2)
                             .foregroundColor(.red)
@@ -740,7 +744,7 @@ struct VehicleActivityContentView: View {
 
                     if context.state.status.climateStatus.temperature.isPlausibleForDisplay {
                         let temp = context.state.status.climateStatus.temperature
-                        Text("\(Int(temp.value))\(temp.units.symbol)")
+                        Text(temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()))
                             .font(.title3)
                             .fontWeight(.semibold)
                     }
@@ -800,7 +804,8 @@ struct VehicleActivityContentView: View {
 
                 // Stop button (only for climate and debug, not charging)
                 if context.state.activityType != .charging {
-                    Button(intent: StopLiveActivityIntent(vin: context.attributes.vin, activityType: context.state.activityType)) {
+                    let vin = context.attributes.vin.isEmpty ? context.state.status.vin : context.attributes.vin
+                    Button(intent: StopLiveActivityIntent(vin: vin, activityType: context.state.activityType)) {
                         HStack(spacing: 4) {
                             Image(systemName: context.state.activityType == .climate ? "power" : "stop.fill")
                             Text("Stop")

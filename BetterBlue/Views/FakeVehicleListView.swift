@@ -69,37 +69,31 @@ struct FakeVehicleListView: View {
     private func addNewVehicle() {
         let newVehicle = createDefaultFakeVehicle(index: vehicles.count, accountId: accountId)
         vehicles.append(newVehicle)
-        modelContext.insert(newVehicle)
 
-        // If we have an accountId, establish the SwiftData relationship
+        // Only persist immediately when editing an existing account; during
+        // AddAccountView (`accountId == nil`), defer insertion until Save so
+        // cancelling does not leave orphaned vehicles in SwiftData.
         if let accountId {
-            // Find the account and add this vehicle to its relationship
+            modelContext.insert(newVehicle)
             let accountFetch = FetchDescriptor<BBAccount>(predicate: #Predicate { $0.id == accountId })
             if let account = try? modelContext.fetch(accountFetch).first {
-                if account.vehicles == nil {
-                    account.vehicles = []
-                }
-                // Set the owning side of the relationship first so
-                // `newVehicle.account` is populated immediately. Appending
-                // only to the account's collection can leave the inverse
-                // nil until SwiftData's relationship tracker catches up,
-                // which in turn makes the vehicle's first status refresh
-                // fail with "Account not found for vehicle".
                 newVehicle.account = account
-                account.vehicles?.append(newVehicle)
             }
+            saveChanges()
         }
-
-        saveChanges()
     }
 
     private func deleteVehicles(offsets: IndexSet) {
         for index in offsets.reversed() {
             let vehicle = vehicles[index]
-            modelContext.delete(vehicle)
+            if vehicle.modelContext != nil {
+                modelContext.delete(vehicle)
+            }
             vehicles.remove(at: index)
         }
-        saveChanges()
+        if accountId != nil {
+            saveChanges()
+        }
     }
 
     private func moveVehicles(from source: IndexSet, to destination: Int) {

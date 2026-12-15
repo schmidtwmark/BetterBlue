@@ -550,7 +550,11 @@ struct SurroundViewMonitorView: View {
         imageryTask = Task {
             loadingCaptureID = capture.id
             loadError = nil
-            defer { loadingCaptureID = nil }
+            defer {
+                if loadingCaptureID == capture.id {
+                    loadingCaptureID = nil
+                }
+            }
 
             do {
                 let loaded = try await account.fetchSurroundViewImagery(
@@ -642,13 +646,12 @@ struct SurroundViewMonitorView: View {
             do {
                 try await Task.sleep(for: .seconds(Self.pollInterval))
             } catch {
-                // Cancelled — the user backed out or hit Stop Waiting.
-                capturePhase = nil
+                // Cancelled — don't clobber a replacement task's phase.
+                if !Task.isCancelled { capturePhase = nil }
                 return
             }
 
             if Task.isCancelled {
-                capturePhase = nil
                 return
             }
 

@@ -6,6 +6,9 @@
 //
 
 import BetterBlueKit
+#if DEBUG
+import CoreData
+#endif
 import Foundation
 import SwiftData
 
@@ -16,6 +19,25 @@ import SwiftData
 /// writing to it, and more SQLite work to be caught holding a lock when the
 /// app is suspended (0xdead10cc).
 @MainActor var appModelContainer: ModelContainer?
+
+/// Process-scoped non-CloudKit container reused across calls in Widget,
+/// App Intent, and Watch Complication extensions so a single timeline reload
+/// or intent execution doesn't open 2–3 overlapping containers (30 MB Jetsam
+/// budget / SQLite lock contention).
+@MainActor private var extensionModelContainer: ModelContainer?
+
+@MainActor
+func sharedBackgroundModelContainer() throws -> ModelContainer {
+    if let appModelContainer {
+        return appModelContainer
+    }
+    if let extensionModelContainer {
+        return extensionModelContainer
+    }
+    let container = try createSharedModelContainer(enableCloudKit: false)
+    extensionModelContainer = container
+    return container
+}
 
 func getSimulatorStoreURL() -> URL {
     // In simulator, use a fixed shared location to work around App Group container isolation
@@ -58,9 +80,10 @@ func createContainer(storeURL: URL, schema: Schema, cloudKitDatabase: ModelConfi
             code: 1002,
             userInfo: [
                 NSLocalizedDescriptionKey:
-                    "Failed to create data storage",
+                    "Failed to create data storage: \(error.localizedDescription)",
                 NSLocalizedRecoverySuggestionErrorKey:
-                    "Try restarting the app. If the problem persists, contact support."
+                    "Try restarting the app. If the problem persists, contact support.",
+                NSUnderlyingErrorKey: error
             ],
         )
     }
@@ -102,12 +125,16 @@ func cleanupOrphanedVehicles(container: ModelContainer) {
     let context = container.mainContext
 
     do {
+        let existingAccountIDs = Set(try context.fetch(FetchDescriptor<BBAccount>()).map(\.id))
         let vehicleDescriptor = FetchDescriptor<BBVehicle>()
         let allVehicles = try context.fetch(vehicleDescriptor)
 
         var deletedCount = 0
-        for vehicle in allVehicles where vehicle.account == nil {
-            BBLogger.info(.app, "Purging orphaned vehicle \(vehicle.vin) (\(vehicle.displayName))")
+        // Only purge vehicles whose accountId doesn't match any known account —
+        // during multi-batch CloudKit imports a vehicle row can briefly arrive
+        // before its relationship to an existing BBAccount resolves.
+        for vehicle in allVehicles where vehicle.account == nil && !existingAccountIDs.contains(vehicle.accountId) {
+            BBLogger.info(.app, "Purging orphaned vehicle \(vehicle.vin.suffix(6)) (\(vehicle.displayName))")
             context.delete(vehicle)
             deletedCount += 1
         }
@@ -201,8 +228,11 @@ func cleanupDuplicateVehicles(container: ModelContainer) {
 
         var deletedCount = 0
         for (_, rows) in groups where rows.count > 1 {
+            // Deterministic tie-breaker (`id.uuidString`) so two devices syncing
+            // duplicate vehicles always pick the same keeper and never delete both.
             let ordered = rows.sorted {
-                ($0.isHidden ? 1 : 0, $0.sortOrder) < ($1.isHidden ? 1 : 0, $1.sortOrder)
+                ($0.isHidden ? 1 : 0, $0.sortOrder, $0.id.uuidString)
+                    < ($1.isHidden ? 1 : 0, $1.sortOrder, $1.id.uuidString)
             }
             let keeper = ordered[0]
             for duplicate in ordered.dropFirst() {
@@ -247,13 +277,77 @@ func createSharedModelContainer(enableCloudKit: Bool = true) throws -> ModelCont
             cloudKitDatabase: cloudKitDatabase
         )
 
-        if let container = try? ModelContainer(
-            for: schema,
-            configurations: [cloudConfig]
-        ) {
-            return container
+        do {
+            return try ModelContainer(
+                for: schema,
+                configurations: [cloudConfig]
+            )
+        } catch {
+            BBLogger.warning(
+                .app,
+                "BetterBlue: Default iCloud ModelContainer failed (\(error)), falling back to App Group store URL"
+            )
         }
         let storeURL = try getAppGroupStoreURL()
         return try createContainer(storeURL: storeURL, schema: schema, cloudKitDatabase: cloudKitDatabase)
     #endif
 }
+
+#if DEBUG
+/// Pushes the entire SwiftData/Core Data model (including optional fields that
+/// happen to be `nil` on the developer's own vehicles, such as `accessoryOn`)
+/// into the CloudKit Development schema using a disposable temporary SQLite
+/// store — never touching the real App Group store.
+/// After running this once on a Debug device signed into iCloud, open CloudKit
+/// Console → Deploy Schema Changes… to promote every field to Production
+/// (BetterBlue#140).
+func initializeCloudKitDevelopmentSchema() async throws {
+    try await Task.detached(priority: .userInitiated) {
+        let modelTypes: [any PersistentModel.Type] = [
+            BBAccount.self,
+            BBVehicle.self,
+            BBHTTPLog.self,
+            ClimatePreset.self
+        ]
+        guard let managedObjectModel = NSManagedObjectModel.makeManagedObjectModel(for: modelTypes) else {
+            throw NSError(
+                domain: "BetterBlue",
+                code: 1003,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to build NSManagedObjectModel from SwiftData models."]
+            )
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudkit-schema-init-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storeURL = tempDir.appendingPathComponent("schema-init.sqlite")
+        let description = NSPersistentStoreDescription(url: storeURL)
+        description.cloudKitContainerOptions = NSPersistentCloudKitContainerOptions(
+            containerIdentifier: AppIdentifiers.iCloudContainer
+        )
+        description.shouldAddStoreAsynchronously = false
+
+        let container = NSPersistentCloudKitContainer(
+            name: "BetterBlueSchemaInit",
+            managedObjectModel: managedObjectModel
+        )
+        container.persistentStoreDescriptions = [description]
+
+        var loadError: Error?
+        container.loadPersistentStores { _, error in
+            loadError = error
+        }
+        if let loadError {
+            throw loadError
+        }
+
+        try container.initializeCloudKitSchema(options: [])
+
+        for store in container.persistentStoreCoordinator.persistentStores {
+            try? container.persistentStoreCoordinator.remove(store)
+        }
+    }.value
+}
+#endif

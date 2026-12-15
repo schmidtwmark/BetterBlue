@@ -37,6 +37,7 @@ struct AccountInfoView: View {
     /// refresh-token mode. Switching back to password is instant —
     /// only the "into" direction needs the consent step.
     @State private var showingRefreshTokenInfo: Bool = false
+    @State private var successDismissTask: Task<Void, Never>?
     @Namespace private var fallbackTransition
 
     /// Refresh-token auth is a Hyundai EU feature only. Gates both the
@@ -57,6 +58,7 @@ struct AccountInfoView: View {
     }
 
     var body: some View {
+        PersistentModelGuard(model: account) {
         Form {
             Section {
                 HStack {
@@ -255,7 +257,7 @@ struct AccountInfoView: View {
                     await savePassword()
                 }
             }
-            .disabled(newPassword.isEmpty && account.refreshToken.isEmpty)
+            .disabled(newPassword.isEmpty)
         }
         .alert("Change PIN", isPresented: $showingPinDialog) {
             SecureField("New PIN", text: $newPin)
@@ -276,6 +278,7 @@ struct AccountInfoView: View {
                     await saveRefreshToken()
                 }
             }
+            .disabled(newToken.isEmpty)
         }
         .sheet(isPresented: $showingRefreshTokenInfo) {
             RefreshTokenInfoSheet {
@@ -306,6 +309,10 @@ struct AccountInfoView: View {
                 && account.password.isEmpty
                 && !account.refreshToken.isEmpty
         }
+        .onDisappear {
+            successDismissTask?.cancel()
+        }
+        }
     }
 
     /// Clears the session and re-logs in, then
@@ -332,10 +339,11 @@ struct AccountInfoView: View {
         }
     }
 
+    @discardableResult
     fileprivate func checkNewAccountData(password: String = "", pin: String = "",
-                                         refreshToken: String = "") async throws {
-        // We don't need to create a new Account struct, just test authentication
-        // Test the new credentials by trying to authenticate
+                                         refreshToken: String = "") async throws -> String {
+        // Test the new credentials while carrying forward device trust anchors
+        // so MFA-gated accounts don't spuriously re-challenge on PIN/password edits.
         let testAccount = BBAccount(
             username: account.username,
             password: password,
@@ -344,9 +352,22 @@ struct AccountInfoView: View {
             brand: account.brandEnum,
             region: account.regionEnum,
         )
+        testAccount.deviceId = account.deviceId
+        testAccount.rememberMeToken = account.rememberMeToken
         try await testAccount.initialize(modelContext: modelContext)
+        return testAccount.refreshToken
     }
-    
+
+    private func showTransientSuccess(_ message: String) {
+        successMessage = message
+        successDismissTask?.cancel()
+        successDismissTask = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            successMessage = nil
+        }
+    }
+
     private func savePassword() async {
         guard !newPassword.isEmpty else { return }
 
@@ -356,20 +377,14 @@ struct AccountInfoView: View {
         do {
             try await checkNewAccountData(password: newPassword, pin: account.pin)
 
-            // If successful, update the account
             await MainActor.run {
                 BBAccount.updateAccount(account, password: newPassword, pin: account.pin,
-                                        refreshToken: account.refreshToken, modelContext: modelContext)
+                                        refreshToken: "", modelContext: modelContext)
                 newPassword = ""
                 isLoading = false
                 saveError = nil
-                successMessage = "Password updated successfully"
                 showingPasswordDialog = false
-
-                // Auto-dismiss success message after 3 seconds
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    successMessage = nil
-                }
+                showTransientSuccess("Password updated successfully")
             }
 
         } catch {
@@ -386,26 +401,25 @@ struct AccountInfoView: View {
     }
 
     private func saveRefreshToken() async {
+        guard !newToken.isEmpty else { return }
         isLoading = true
         saveError = nil
 
         do {
-            try await checkNewAccountData(password: account.password, refreshToken: newToken)
+            let validatedToken = try await checkNewAccountData(
+                password: "", pin: account.pin, refreshToken: newToken
+            )
 
             await MainActor.run {
-                BBAccount.updateAccount(account, password: account.password, pin: account.pin,
-                                        refreshToken: newToken, modelContext: modelContext)
+                BBAccount.updateAccount(account, password: "", pin: account.pin,
+                                        refreshToken: validatedToken.isEmpty ? newToken : validatedToken,
+                                        modelContext: modelContext)
+                newToken = ""
                 isLoading = false
                 saveError = nil
-                successMessage = "Refresh Token updated successfully"
                 showingRefreshTDialog = false
-
-                // Auto-dismiss success message after 3 seconds
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    successMessage = nil
-                }
+                showTransientSuccess("Refresh Token updated successfully")
             }
-
 
         } catch {
             await MainActor.run {
@@ -427,25 +441,20 @@ struct AccountInfoView: View {
         saveError = nil
 
         do {
-            // We don't need to create a new Account struct, just test authentication
+            try await checkNewAccountData(
+                password: account.password,
+                pin: newPin,
+                refreshToken: account.refreshToken
+            )
 
-            // Test the new credentials by trying to authenticate
-            try await checkNewAccountData(password: account.password, pin: newPin)
-
-            // If successful, update the account
             await MainActor.run {
                 BBAccount.updateAccount(account, password: account.password, pin: newPin,
                                         refreshToken: account.refreshToken, modelContext: modelContext)
                 newPin = ""
                 isLoading = false
                 saveError = nil
-                successMessage = "PIN updated successfully"
                 showingPinDialog = false
-
-                // Auto-dismiss success message after 3 seconds
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    successMessage = nil
-                }
+                showTransientSuccess("PIN updated successfully")
             }
 
         } catch {

@@ -25,9 +25,21 @@ private let liveActivityBackendURL = "https://6rx06wxs8f.execute-api.us-east-1.a
 final class LiveActivityManager {
     static let shared = LiveActivityManager()
 
-    private var deviceToken: String?
+    private static let deviceTokenKey = "LiveActivityDeviceToken"
+
+    /// Persisted APNs device token so cold background wakeups / nightly pushes
+    /// can call the backend before `didRegisterForRemoteNotifications` fires.
+    private var deviceToken: String? = UserDefaults.standard.string(forKey: LiveActivityManager.deviceTokenKey)
     private var isRegisteredWithBackend = false
+    private var lastBackendRegistrationDate: Date?
     private var isObservingPushToStartTokens = false
+    private var commandPollTasksByVIN: [String: Task<Void, Never>] = [:]
+
+    /// Minimum interval between idempotent foreground re-registrations for an
+    /// already-active Live Activity, recovering if the backend row expired or
+    /// was dropped without spamming `/wakeup` on every local UI refresh
+    /// (BetterBlue#138).
+    private static let backendReregisterInterval: TimeInterval = 15 * 60
 
     /// How long an update's numbers count as current. Charging wakeups
     /// come every 5 minutes, so this is several missed in a row. Past it,
@@ -65,8 +77,14 @@ final class LiveActivityManager {
     private init() {}
 
     func setDeviceToken(_ token: String) {
+        let tokenChanged = deviceToken != token
         deviceToken = token
-        AppLogger.liveActivity.info("Device token set: \(token.prefix(20), privacy: .public)...")
+        UserDefaults.standard.set(token, forKey: Self.deviceTokenKey)
+        if tokenChanged {
+            isRegisteredWithBackend = false
+            lastBackendRegistrationDate = nil
+        }
+        AppLogger.liveActivity.info("Device token set: \(token.prefix(12), privacy: .public)...")
 
         // If we have active Live Activities, register with backend now
         #if canImport(ActivityKit)
@@ -284,10 +302,12 @@ final class LiveActivityManager {
             "Retiring Live Activity for \(vin.prefix(8), privacy: .public): \(reason, privacy: .public)"
         )
         nonisolated(unsafe) let activity = existingActivity
+        let endedId = activity.id
         await activity.end(nil, dismissalPolicy: .immediate)
-        // `<= 1`: the just-ended activity can still appear in `activities`
-        // briefly, so "1 or fewer remaining" means "none left that need pushes."
-        if Activity<VehicleActivityAttributes>.activities.count <= 1 {
+        let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
+            $0.id != endedId && $0.activityState == .active
+        }
+        if !hasOtherActive {
             await unregisterFromBackend()
         }
         #endif
@@ -310,7 +330,7 @@ final class LiveActivityManager {
     /// process); otherwise one without CloudKit — the app's container
     /// mirrors whatever it saves.
     private static func backgroundContainer() -> ModelContainer? {
-        appModelContainer ?? (try? createSharedModelContainer(enableCloudKit: false))
+        try? sharedBackgroundModelContainer()
     }
 
     /// Per-activity SwiftData scope. Opens a fresh `ModelContext`,
@@ -328,7 +348,7 @@ final class LiveActivityManager {
     ) async throws -> (VehicleStatus, VehicleSnapshot)? {
         let context = ModelContext(container)
 
-        var descriptor: FetchDescriptor<BBVehicle>
+        let descriptor: FetchDescriptor<BBVehicle>
         if !vin.isEmpty {
             descriptor = FetchDescriptor(predicate: #Predicate<BBVehicle> { $0.vin == vin })
         } else if let vehicleId {
@@ -336,16 +356,26 @@ final class LiveActivityManager {
         } else {
             return nil
         }
-        descriptor.fetchLimit = 1
 
-        guard let vehicle = try context.fetch(descriptor).first,
+        let matches = try context.fetch(descriptor)
+        let resolvedVehicle = matches.first { $0.account != nil && !$0.isHidden }
+            ?? matches.first { $0.account != nil }
+        guard let vehicle = resolvedVehicle,
               let account = vehicle.account else {
             AppLogger.liveActivity.error("Vehicle or account not found for VIN: \(vin.prefix(8), privacy: .public)")
             return nil
         }
 
         try await account.initialize(modelContext: context, deviceType: .liveActivity)
-        let status = try await account.fetchVehicleStatus(for: vehicle, modelContext: context, cached: cached)
+        // Pass `updateLiveActivity: false`: the wakeup/nightly handler itself
+        // calls `refreshOrRetireActivity`, avoiding a racing unstructured update
+        // that could overwrite `wakeupCount`.
+        let status = try await account.fetchVehicleStatus(
+            for: vehicle,
+            modelContext: context,
+            cached: cached,
+            updateLiveActivity: false
+        )
 
         vehicle.updateStatus(with: status)
         try context.save()
@@ -356,7 +386,7 @@ final class LiveActivityManager {
 
     func updateActivity(for vehicle: BBVehicle, status: VehicleStatus, modelContext: ModelContext) {
         #if canImport(ActivityKit)
-        guard AppSettings.shared.liveActivitiesEnabled else { return }
+        guard AppSettings.liveLiveActivitiesEnabled() else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         var type: LiveActivityType = .none
@@ -367,8 +397,14 @@ final class LiveActivityManager {
             // Waiting for the schedule gets the charging card too, showing
             // when the charge starts.
             type = .charging
+        } else if let existing = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id),
+                  existing.content.state.activityType == .climate,
+                  status.climateStatus.airControlOn {
+            // Keep an already-running command-initiated climate Live Activity
+            // alive while climate is confirmed active instead of killing it
+            // during its own post-command poll.
+            type = .climate
         }
-        // Note: Climate live activity removed due to infrequent updates making it a poor UX
 
         if type != .none {
             startOrUpdateActivity(for: vehicle, status: status, type: type)
@@ -428,7 +464,7 @@ final class LiveActivityManager {
     /// Start or stop the debug Live Activity based on the vehicle's debugLiveActivity flag
     func updateDebugActivity(for vehicle: BBVehicle) {
         #if canImport(ActivityKit)
-        guard AppSettings.shared.liveActivitiesEnabled else { return }
+        guard AppSettings.liveLiveActivitiesEnabled() else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         if vehicle.debugLiveActivity {
@@ -453,9 +489,12 @@ final class LiveActivityManager {
         climatePresetIcon: String? = nil
     ) {
         #if canImport(ActivityKit)
-        guard AppSettings.shared.liveActivitiesEnabled else { return }
+        guard AppSettings.liveLiveActivitiesEnabled() else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         guard let status = createStatusFromVehicle(vehicle) else { return }
+
+        let vin = vehicle.vin
+        let vehicleId = vehicle.id
 
         startOrUpdateActivity(
             for: vehicle,
@@ -465,14 +504,22 @@ final class LiveActivityManager {
             climatePresetIcon: climatePresetIcon
         )
 
-        // Poll for state change in background
-        Task {
+        // Avoid spawning a 35s polling task inside short-lived widget/intent extensions.
+        guard Self.isAppActive else { return }
+
+        // Cancel any previous poll task for this VIN so an older task's delayed
+        // cleanup cannot kill a newly started activity.
+        commandPollTasksByVIN[vin]?.cancel()
+        commandPollTasksByVIN[vin] = Task { @MainActor [weak self] in
+            defer {
+                if self?.commandPollTasksByVIN[vin] != nil {
+                    self?.commandPollTasksByVIN[vin] = nil
+                }
+            }
+
             var taskId = UIBackgroundTaskIdentifier.invalid
             if let app = UIApplication.value(forKeyPath: "sharedApplication") as? UIApplication {
                 taskId = app.beginBackgroundTask(withName: "CommandActivityPoll") {
-                    // iOS is about to suspend us: end the task now so RunningBoard
-                    // doesn't force-kill the app (0xdead10cc). Guard so the `defer`
-                    // below doesn't double-end the same identifier.
                     if taskId != .invalid {
                         app.endBackgroundTask(taskId)
                         taskId = .invalid
@@ -488,21 +535,39 @@ final class LiveActivityManager {
             }
 
             for _ in 1...3 {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                guard let account = vehicle.account else { break }
-                try? await account.fetchAndUpdateVehicleStatus(for: vehicle, modelContext: modelContext)
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, vehicle.isLive, let account = vehicle.account else { return }
+                try? await account.fetchAndUpdateVehicleStatus(
+                    for: vehicle,
+                    modelContext: modelContext,
+                    cached: false
+                )
+                guard !Task.isCancelled, vehicle.isLive else { return }
 
+                let chargingOrWaiting = vehicle.evStatus?.charging == true
+                    || vehicle.evStatus?.isWaitingForScheduledCharge == true
                 if (type == .climate && vehicle.climateStatus?.airControlOn == true) ||
-                    (type == .charging && vehicle.evStatus?.charging == true) {
-                    break
+                    (type == .charging && chargingOrWaiting) {
+                    return
                 }
             }
 
-            // If state didn't change, end the activity after a delay
+            guard !Task.isCancelled, vehicle.isLive else { return }
+            let chargingOrWaiting = vehicle.evStatus?.charging == true
+                || vehicle.evStatus?.isWaitingForScheduledCharge == true
             if (type == .climate && vehicle.climateStatus?.airControlOn != true) ||
-                (type == .charging && vehicle.evStatus?.charging != true) {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                endActivity(for: vehicle)
+                (type == .charging && !chargingOrWaiting) {
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await self?.retireActivity(forVIN: vin, vehicleId: vehicleId, reason: "command state did not confirm")
             }
         }
         #endif
@@ -581,10 +646,15 @@ final class LiveActivityManager {
                 await activity.update(ActivityContent(state: contentState, staleDate: Self.staleDate(for: status)))
             }
             // Waiting holds the wakeups until the charge is due; charging
-            // wants them now. Re-register when that flips.
+            // wants them now. Re-register when that flips, or when the
+            // foregrounded app refreshes an existing activity whose backend
+            // registration may have expired or been dropped (BetterBlue#138).
             let isWaiting = status.evStatus?.isWaitingForScheduledCharge == true
-            if type == .charging, wasWaiting != isWaiting {
-                Task { await registerWithBackend(activityType: .charging, startAt: Self.wakeupStart(for: status)) }
+            let registrationStale = !isRegisteredWithBackend
+                || lastBackendRegistrationDate.map { Date().timeIntervalSince($0) >= Self.backendReregisterInterval } ?? true
+            if (type == .charging && wasWaiting != isWaiting)
+                || (Self.isAppActive && (type == .charging || type == .debug) && registrationStale) {
+                Task { await registerWithBackend(activityType: type, startAt: Self.wakeupStart(for: status)) }
             }
         } else {
             let contentState = VehicleActivityAttributes.ContentState(
@@ -626,6 +696,7 @@ final class LiveActivityManager {
         guard let url = URL(string: "\(liveActivityBackendURL)/\(path)") else { return 0 }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (_, response) = try await URLSession.shared.data(for: request)
@@ -663,6 +734,7 @@ final class LiveActivityManager {
             let statusCode = try await postToBackend("wakeup", body: body)
             if statusCode == 200 {
                 isRegisteredWithBackend = true
+                lastBackendRegistrationDate = Date()
                 AppLogger.liveActivity.info("Registered with backend for wakeup pushes (type: \(activityType.rawValue, privacy: .public))")
             } else {
                 AppLogger.liveActivity.error("Backend registration failed: \(statusCode)")
@@ -672,12 +744,26 @@ final class LiveActivityManager {
         }
     }
 
+    func unregisterFromBackendIfNoActiveActivities() async {
+        #if canImport(ActivityKit)
+        let hasActive = Activity<VehicleActivityAttributes>.activities.contains { $0.activityState == .active }
+        if !hasActive {
+            await unregisterFromBackend()
+        }
+        #endif
+    }
+
     private func unregisterFromBackend() async {
         guard let deviceToken = deviceToken else { return }
         do {
-            _ = try await postToBackend("wakeup/unregister", body: ["pushToken": deviceToken])
-            isRegisteredWithBackend = false
-            AppLogger.liveActivity.info("Unregistered from backend")
+            let statusCode = try await postToBackend("wakeup/unregister", body: ["pushToken": deviceToken])
+            if (200..<300).contains(statusCode) {
+                isRegisteredWithBackend = false
+                lastBackendRegistrationDate = nil
+                AppLogger.liveActivity.info("Unregistered from backend")
+            } else {
+                AppLogger.liveActivity.error("Backend unregistration failed: \(statusCode)")
+            }
         } catch {
             AppLogger.liveActivity.error("Backend unregistration error: \(error)")
         }
@@ -690,11 +776,14 @@ final class LiveActivityManager {
         }
 
         nonisolated(unsafe) let activity = existingActivity
+        let endedId = activity.id
         Task { @MainActor in
             await activity.end(nil, dismissalPolicy: .immediate)
 
-            // If no more active Live Activities, unregister from backend
-            if Activity<VehicleActivityAttributes>.activities.count <= 1 {
+            let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
+                $0.id != endedId && $0.activityState == .active
+            }
+            if !hasOtherActive {
                 await unregisterFromBackend()
             }
         }
@@ -871,7 +960,7 @@ final class LiveActivityManager {
     /// that vehicle's name, or nil when no EV reports an off-peak window.
     static func defaultNightlyCheckTime(for vehicles: [BBVehicle]) -> (time: TimeOfDay, vehicleName: String, offPeakStart: TimeOfDay)? {
         let first = vehicles
-            .filter { $0.fuelType.hasElectricCapability }
+            .filter { !$0.isHidden && $0.account != nil && $0.fuelType.hasElectricCapability }
             .sorted { $0.sortOrder < $1.sortOrder }
             .first { $0.evStatus?.chargingSchedule?.offPeakEnabled == true }
         guard let first, let start = first.evStatus?.chargingSchedule?.offPeakWindow.start else { return nil }
@@ -900,9 +989,13 @@ final class LiveActivityManager {
         guard settings.liveActivitiesEnabled, settings.nightlyChargeCheckEnabled else {
             guard lastSent != nil else { return }
             do {
-                _ = try await postToBackend("nightly/unregister", body: ["pushToken": deviceToken])
-                defaults.removeObject(forKey: Self.lastNightlyRegistrationKey)
-                AppLogger.liveActivity.info("Nightly charge check off")
+                let statusCode = try await postToBackend("nightly/unregister", body: ["pushToken": deviceToken])
+                if (200..<300).contains(statusCode) {
+                    defaults.removeObject(forKey: Self.lastNightlyRegistrationKey)
+                    AppLogger.liveActivity.info("Nightly charge check off")
+                } else {
+                    AppLogger.liveActivity.error("Nightly unregister failed: \(statusCode)")
+                }
             } catch {
                 AppLogger.liveActivity.error("Nightly unregister error: \(error)")
             }
@@ -944,7 +1037,7 @@ final class LiveActivityManager {
         AppLogger.liveActivity.info("Handling nightly charge check...")
         #if canImport(ActivityKit)
         let settings = AppSettings.shared
-        guard settings.liveActivitiesEnabled, settings.nightlyChargeCheckEnabled,
+        guard AppSettings.liveLiveActivitiesEnabled(), settings.nightlyChargeCheckEnabled,
               ActivityAuthorizationInfo().areActivitiesEnabled,
               let container = Self.backgroundContainer() else {
             await acknowledgeNightlyCheck(outcome: "disabled")
@@ -955,7 +1048,7 @@ final class LiveActivityManager {
             let context = ModelContext(container)
             let vehicles = (try? context.fetch(FetchDescriptor<BBVehicle>())) ?? []
             return vehicles
-                .filter { $0.fuelType.hasElectricCapability && $0.account != nil }
+                .filter { !$0.isHidden && $0.fuelType.hasElectricCapability && $0.account != nil }
                 .sorted { $0.sortOrder < $1.sortOrder }
                 .map { ($0.vin, $0.id) }
         }()

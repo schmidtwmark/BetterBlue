@@ -34,6 +34,10 @@ struct SettingsView: View {
     // Debug functionality - only in debug builds
     @State private var showingClearDataAlert = false
     @State private var clearDataResult: String?
+    #if DEBUG
+    @State private var isInitializingCloudKitSchema = false
+    @State private var cloudKitSchemaResult: String?
+    #endif
     @State private var showingLiveActivitiesInfo = false
     @State private var showingExportSheet = false
 
@@ -231,9 +235,30 @@ struct SettingsView: View {
                             DiagnosticInfoView()
                         }
 
-                        NavigationLink("Widget Status") {
-                            WidgetStatusDebugView()
-                        }
+                        #if DEBUG
+                            NavigationLink("Widget Status") {
+                                WidgetStatusDebugView()
+                            }
+
+                            Button {
+                                runCloudKitSchemaInit()
+                            } label: {
+                                HStack {
+                                    Text("Initialize CloudKit Schema")
+                                    if isInitializingCloudKitSchema {
+                                        Spacer()
+                                        ProgressView()
+                                    }
+                                }
+                            }
+                            .disabled(isInitializingCloudKitSchema)
+
+                            if let schemaResult = cloudKitSchemaResult {
+                                Text(schemaResult)
+                                    .font(.caption)
+                                    .foregroundColor(schemaResult.hasPrefix("Error") ? .red : .green)
+                            }
+                        #endif
                     }
 
                     Button("Clear All Data") {
@@ -383,6 +408,28 @@ struct SettingsView: View {
             }
         }
     }
+
+    #if DEBUG
+    private func runCloudKitSchemaInit() {
+        isInitializingCloudKitSchema = true
+        cloudKitSchemaResult = nil
+        Task {
+            do {
+                try await initializeCloudKitDevelopmentSchema()
+                await MainActor.run {
+                    isInitializingCloudKitSchema = false
+                    cloudKitSchemaResult =
+                        "Development schema initialized. Open CloudKit Console → Deploy Schema Changes to push to Production."
+                }
+            } catch {
+                await MainActor.run {
+                    isInitializingCloudKitSchema = false
+                    cloudKitSchemaResult = "Error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+    #endif
 
     private func clearAllData() {
         do {

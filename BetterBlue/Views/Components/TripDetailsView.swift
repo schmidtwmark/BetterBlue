@@ -310,9 +310,11 @@ struct TripDetailsView: View {
     // MARK: - Period helpers
 
     private var selectedWeekStart: Date {
-        let cal = Calendar.current
-        var comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: Date())
-        comps.weekday = 2 // Monday
+        // Use ISO-8601 Monday-first calendar so Sunday stays at the end of
+        // the current week instead of jumping forward to next Monday in US/CA.
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = Calendar.current.timeZone
+        let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: Date())
         let thisMonday = cal.date(from: comps) ?? Date()
         return cal.date(byAdding: .weekOfYear, value: periodOffset, to: thisMonday) ?? Date()
     }
@@ -426,8 +428,9 @@ struct TripDetailsView: View {
                     detailedTrips[date] = []
                 }
             } catch {
+                guard !(error is CancellationError) else { return }
                 BBLogger.error(.api, "TripDetailsView: Failed to fetch detailed trips for \(date): \(error)")
-                detailedTrips[date] = []
+                // Leave `detailedTrips[date]` unset so revisiting the period can retry.
             }
         }
     }
@@ -464,19 +467,23 @@ struct TripDetailRow: View {
     private var effectiveAvgSpeed: Int {
         if let detailedTrips = detailedTrips, !detailedTrips.isEmpty {
             let validSpeeds = detailedTrips.filter { $0.avgSpeed > 0 }
-            if validSpeeds.isEmpty { return Int(trip.avgSpeed) }
+            if validSpeeds.isEmpty {
+                return Int(trip.distance.units.convert(trip.avgSpeed, to: distanceUnit).rounded())
+            }
             let avg = validSpeeds.reduce(0.0) { $0 + $1.avgSpeed } / Double(validSpeeds.count)
-            return Int(detailSpeedUnits.convert(avg, to: distanceUnit))
+            return Int(detailSpeedUnits.convert(avg, to: distanceUnit).rounded())
         }
-        return Int(trip.avgSpeed)
+        return Int(trip.distance.units.convert(trip.avgSpeed, to: distanceUnit).rounded())
     }
 
     private var effectiveMaxSpeed: Int {
         if let detailedTrips = detailedTrips, !detailedTrips.isEmpty {
             let max = detailedTrips.map { $0.maxSpeed }.max() ?? 0
-            return max > 0 ? Int(detailSpeedUnits.convert(max, to: distanceUnit)) : Int(trip.maxSpeed)
+            return max > 0
+                ? Int(detailSpeedUnits.convert(max, to: distanceUnit).rounded())
+                : Int(trip.distance.units.convert(trip.maxSpeed, to: distanceUnit).rounded())
         }
-        return Int(trip.maxSpeed)
+        return Int(trip.distance.units.convert(trip.maxSpeed, to: distanceUnit).rounded())
     }
 
     private var speedUnitString: String {

@@ -221,7 +221,7 @@ struct WatchVehicleView: View {
                         currentAction: isLocked ? unlockAction : lockAction,
                         allActions: [lockAction, unlockAction],
                         menuLabel: "Door Actions",
-                        vehicle: vehicle,
+                        vehicle: currentVehicle,
                         sharedError: $lastError,
                     )
 
@@ -230,7 +230,7 @@ struct WatchVehicleView: View {
                         currentAction: isClimateRunning ? stopClimateAction : startClimateAction,
                         allActions: [startClimateAction, stopClimateAction],
                         menuLabel: "Climate Actions",
-                        vehicle: vehicle,
+                        vehicle: currentVehicle,
                         sharedError: $lastError,
                     )
 
@@ -240,7 +240,7 @@ struct WatchVehicleView: View {
                             currentAction: isCharging ? stopChargeAction : startChargeAction,
                             allActions: [startChargeAction, stopChargeAction],
                             menuLabel: "Charge Actions",
-                            vehicle: vehicle,
+                            vehicle: currentVehicle,
                             sharedError: $lastError,
                         )
                     }
@@ -270,13 +270,11 @@ struct WatchVehicleView: View {
             }
             .padding()
         }
-        .onAppear {
-            // Auto-refresh if data is older than 5 minutes
-            if let lastUpdated = currentVehicle.lastUpdated,
-               lastUpdated < Date().addingTimeInterval(-300) {
-                Task {
-                    await refreshStatus()
-                }
+        .task(id: currentVehicle.vin) {
+            // Auto-refresh if never updated or older than 5 minutes
+            if currentVehicle.lastUpdated == nil
+                || (currentVehicle.lastUpdated ?? .distantPast) < Date().addingTimeInterval(-300) {
+                await refreshStatus()
             }
         }
         .sheet(isPresented: $showingSettings) {
@@ -520,20 +518,35 @@ struct WatchVehicleButton: View {
     }
 
     private func performAction(_ action: MainVehicleAction) {
-        currentTask = Task {
-            await MainActor.run {
-                inProgressAction = action
-            }
+        currentTask?.cancel()
+        let actionId = UUID()
+        inProgressAction = action
 
+        currentTask = Task {
             do {
                 try await action.action { _ in }
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    inProgressAction = nil
+                    if inProgressAction?.label == action.label {
+                        inProgressAction = nil
+                    }
                 }
             } catch {
+                // User cancelled the action (e.g. tapped button to abort) — do
+                // not pop a red error sheet for intentional cancellation.
+                if error is CancellationError || Task.isCancelled {
+                    await MainActor.run {
+                        if inProgressAction?.label == action.label {
+                            inProgressAction = nil
+                        }
+                    }
+                    return
+                }
                 BBLogger.warning(.app, "WatchVehicleButton: action failed: \(error)")
                 await MainActor.run {
-                    inProgressAction = nil
+                    if inProgressAction?.label == action.label {
+                        inProgressAction = nil
+                    }
                     // Verification timeout is NOT a failure — the command
                     // was accepted; the backend just hasn't confirmed the
                     // change yet (issue #83). No error sheet for it.
@@ -541,20 +554,12 @@ struct WatchVehicleButton: View {
                        apiError.errorType == .statusVerificationTimeout {
                         return
                     }
-                    // Match the iOS catch site: prefer the action's
-                    // completedText (verb-noun like "Lock vehicle"),
-                    // fall back to the menu label. Only set if the
-                    // page-level slot is currently empty so we don't
-                    // displace an already-visible error sheet.
                     if sharedError == nil {
-                        // Imperative `label` ("Lock", "Start Climate")
-                        // reads grammatically after "Failed to …" in
-                        // the sheet headline; `completedText` would
-                        // give "Failed to locked." which is wrong.
                         sharedError = WatchActionError(action: action.label, error: error)
                     }
                 }
             }
+            _ = actionId
         }
     }
 }

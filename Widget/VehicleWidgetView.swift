@@ -61,8 +61,16 @@ struct VehicleControlsWidget: View {
     let showGasPercent: Bool
     @Environment(\.widgetFamily) private var family
 
+    private var deepLinkURL: URL {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%")
+        let encodedVIN = vehicle.vin.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        return URL(string: "betterblue://vehicle/\(encodedVIN)")
+            ?? URL(string: "betterblue://")!
+    }
+
     var body: some View {
-        Link(destination: URL(string: "betterblue://vehicle/\(vehicle.vin)")!) {
+        Link(destination: deepLinkURL) {
             UnifiedVehicleWidget(
                 vehicle: vehicle,
                 buttons: buttons,
@@ -392,7 +400,10 @@ struct VehicleButtonsView: View {
     private func actionButton(_ button: ConfiguredWidgetButton) -> some View {
         if let intent = button.action.makeIntent(for: vehicle) {
             Button(intent: intent) {
-                Label(button.action.kind.defaultTitle, systemImage: button.action.displayIcon(for: vehicle))
+                Label(
+                    button.action.presetName ?? button.action.kind.defaultTitle,
+                    systemImage: button.action.displayIcon(for: vehicle)
+                )
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }

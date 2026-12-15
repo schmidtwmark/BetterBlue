@@ -147,86 +147,32 @@ enum StackTraceProcessor {
         return extractModuleClassMethod(from: result) ?? symbol
     }
 
-    private static func extractModuleClassMethod(from result: String) -> String? {
-        // Try to extract module name (length-prefixed)
-        guard let firstDigitIndex = result.firstIndex(where: { $0.isNumber }),
-              let lengthStr = String(result[..<firstDigitIndex]).nilIfEmpty,
-              let length = Int(lengthStr),
-              length > 0, length < 50
-        else {
+    /// Reads one length-prefixed identifier (`<digits><chars>`) from the front
+    /// of `input`, returning the identifier and remaining suffix.
+    private static func consumeLengthPrefixedIdentifier(from input: Substring) -> (name: String, remainder: Substring)? {
+        guard let firstDigit = input.firstIndex(where: { $0.isNumber }) else { return nil }
+        let afterPrefix = input[firstDigit...]
+        let endOfDigits = afterPrefix.firstIndex(where: { !$0.isNumber }) ?? afterPrefix.endIndex
+        guard let length = Int(afterPrefix[..<endOfDigits]),
+              length > 0, length < 100 else {
             return nil
         }
-
-        let moduleStartIndex = result.index(firstDigitIndex, offsetBy: lengthStr.count)
-        guard moduleStartIndex < result.endIndex else { return nil }
-
-        let moduleEndIndex = result.index(
-            moduleStartIndex,
-            offsetBy: min(length, result.distance(from: moduleStartIndex, to: result.endIndex)),
-        )
-        guard moduleEndIndex <= result.endIndex else { return nil }
-
-        let moduleName = String(result[moduleStartIndex ..< moduleEndIndex])
-        let remainingResult = String(result[moduleEndIndex...])
-
-        return extractClassMethod(from: remainingResult, moduleName: moduleName)
+        let available = afterPrefix.distance(from: endOfDigits, to: afterPrefix.endIndex)
+        guard available >= length else { return nil }
+        let nameEnd = afterPrefix.index(endOfDigits, offsetBy: length)
+        return (String(afterPrefix[endOfDigits..<nameEnd]), afterPrefix[nameEnd...])
     }
 
-    private static func extractClassMethod(from result: String, moduleName: String) -> String? {
-        // Try to extract class name
-        guard let nextDigitIndex = result.firstIndex(where: { $0.isNumber }),
-              let classLengthStr = String(result[..<nextDigitIndex]).nilIfEmpty,
-              let classLength = Int(classLengthStr),
-              classLength > 0, classLength < 50
-        else {
+    private static func extractModuleClassMethod(from result: String) -> String? {
+        guard let (moduleName, rest1) = consumeLengthPrefixedIdentifier(from: result[...]) else {
+            return nil
+        }
+        guard let (className, rest2) = consumeLengthPrefixedIdentifier(from: rest1) else {
             return "\(moduleName).<unknown>"
         }
-
-        let classStartIndex = result.index(nextDigitIndex, offsetBy: classLengthStr.count)
-        guard classStartIndex < result.endIndex else { return "\(moduleName).<unknown>" }
-
-        let classEndIndex = result.index(
-            classStartIndex,
-            offsetBy: min(
-                classLength,
-                result.distance(from: classStartIndex, to: result.endIndex),
-            ),
-        )
-        guard classEndIndex <= result.endIndex else { return "\(moduleName).<unknown>" }
-
-        let className = String(result[classStartIndex ..< classEndIndex])
-        let remainingResult = String(result[classEndIndex...])
-
-        return extractMethod(from: remainingResult, moduleName: moduleName, className: className)
-    }
-
-    private static func extractMethod(from result: String, moduleName: String, className: String) -> String? {
-        // Try to extract method name
-        guard let methodDigitIndex = result.firstIndex(where: { $0.isNumber }),
-              let methodLengthStr = String(result[..<methodDigitIndex]).nilIfEmpty,
-              let methodLength = Int(methodLengthStr),
-              methodLength > 0,
-              methodLength < 50
-        else {
+        guard let (methodName, _) = consumeLengthPrefixedIdentifier(from: rest2) else {
             return "\(moduleName).\(className).<unknown>"
         }
-
-        let methodStartIndex = result.index(
-            methodDigitIndex,
-            offsetBy: methodLengthStr.count,
-        )
-        guard methodStartIndex < result.endIndex else { return "\(moduleName).\(className).<unknown>" }
-
-        let methodEndIndex = result.index(
-            methodStartIndex,
-            offsetBy: min(
-                methodLength,
-                result.distance(from: methodStartIndex, to: result.endIndex),
-            ),
-        )
-        guard methodEndIndex <= result.endIndex else { return "\(moduleName).\(className).<unknown>" }
-
-        let methodName = String(result[methodStartIndex ..< methodEndIndex])
         return "\(moduleName).\(className).\(methodName)"
     }
 }

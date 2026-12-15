@@ -155,41 +155,55 @@ extension NSUbiquitousKeyValueStore: SyncStore {
     }
 }
 
-/// Shared UserDefaults-based sync store for simulator (uses /tmp/BetterBlue_Shared)
+/// Shared plist-backed sync store for simulator (uses /tmp/BetterBlue_Shared/settings.plist)
 private final class SimulatorSyncStore: SyncStore {
-    private let defaults: UserDefaults
+    private let fileURL: URL
 
     init() {
-        let sharedPath = "/tmp/BetterBlue_Shared"
+        let sharedDir = URL(fileURLWithPath: "/tmp/BetterBlue_Shared", isDirectory: true)
         try? FileManager.default.createDirectory(
-            atPath: sharedPath,
+            at: sharedDir,
             withIntermediateDirectories: true,
             attributes: nil
         )
-        // Use a UserDefaults with a custom suite that points to the shared location
-        defaults = UserDefaults(suiteName: sharedPath) ?? UserDefaults.standard
+        fileURL = sharedDir.appendingPathComponent("settings.plist")
+    }
+
+    private func loadDictionary() -> [String: String] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let dict = try? PropertyListSerialization.propertyList(
+                  from: data, options: [], format: nil
+              ) as? [String: String] else {
+            return [:]
+        }
+        return dict
     }
 
     func string(forKey key: String) -> String? {
-        defaults.string(forKey: key)
+        loadDictionary()[key]
     }
 
     func setString(_ value: String, forKey key: String) {
-        defaults.set(value, forKey: key)
+        var dict = loadDictionary()
+        dict[key] = value
+        if let data = try? PropertyListSerialization.data(
+            fromPropertyList: dict, format: .binary, options: 0
+        ) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
     }
 
-    func performSync() {
-        defaults.synchronize()
-    }
+    func performSync() {}
 }
 
 @MainActor @Observable
 class AppSettings {
     static let shared = AppSettings()
 
-    private let userDefaults = UserDefaults(suiteName: AppIdentifiers.appGroup)!
+    private let userDefaults = UserDefaults(suiteName: AppIdentifiers.appGroup) ?? .standard
     private let syncStore: SyncStore
     private let isSimulator: Bool
+    private var isApplyingExternalSync = false
     private let distanceUnitKey = "DistanceUnit"
     private let temperatureUnitKey = "TemperatureUnit"
     private let efficiencyUnitKey = "EfficiencyUnit"
@@ -202,9 +216,9 @@ class AppSettings {
 
     var preferredDistanceUnit: Distance.Units {
         didSet {
-            // Write to both sync store (for cross-device sync) and UserDefaults (for widgets)
-            syncStore.setString(preferredDistanceUnit.rawValue, forKey: distanceUnitKey)
             userDefaults.set(preferredDistanceUnit.rawValue, forKey: distanceUnitKey)
+            guard !isApplyingExternalSync else { return }
+            syncStore.setString(preferredDistanceUnit.rawValue, forKey: distanceUnitKey)
             syncStore.performSync()
             refreshWidgetsAndLiveActivities()
         }
@@ -212,9 +226,9 @@ class AppSettings {
 
     var preferredTemperatureUnit: Temperature.Units {
         didSet {
-            // Write to both sync store (for cross-device sync) and UserDefaults (for widgets)
-            syncStore.setString(preferredTemperatureUnit.rawValue, forKey: temperatureUnitKey)
             userDefaults.set(preferredTemperatureUnit.rawValue, forKey: temperatureUnitKey)
+            guard !isApplyingExternalSync else { return }
+            syncStore.setString(preferredTemperatureUnit.rawValue, forKey: temperatureUnitKey)
             syncStore.performSync()
             refreshWidgetsAndLiveActivities()
         }
@@ -225,8 +239,9 @@ class AppSettings {
     private var efficiencyUnitChoice: EfficiencyUnit? {
         didSet {
             guard let efficiencyUnitChoice else { return }
-            syncStore.setString(efficiencyUnitChoice.rawValue, forKey: efficiencyUnitKey)
             userDefaults.set(efficiencyUnitChoice.rawValue, forKey: efficiencyUnitKey)
+            guard !isApplyingExternalSync else { return }
+            syncStore.setString(efficiencyUnitChoice.rawValue, forKey: efficiencyUnitKey)
             syncStore.performSync()
         }
     }
@@ -259,6 +274,27 @@ class AppSettings {
     nonisolated private static let appGroupSuiteName = AppIdentifiers.appGroup
     nonisolated private static let distanceUnitKey = "DistanceUnit"
     nonisolated private static let temperatureUnitKey = "TemperatureUnit"
+    nonisolated private static let widgetRefreshIntervalKey = "WidgetRefreshInterval"
+    nonisolated private static let notificationsEnabledKey = "NotificationsEnabled"
+    nonisolated private static let debugModeEnabledKey = "DebugModeEnabled"
+    nonisolated private static let liveActivitiesEnabledKey = "LiveActivitiesEnabled"
+
+    nonisolated static func liveNotificationsEnabled() -> Bool {
+        guard let defaults = UserDefaults(suiteName: appGroupSuiteName) else { return false }
+        return defaults.bool(forKey: notificationsEnabledKey)
+    }
+
+    nonisolated static func liveDebugModeEnabled() -> Bool {
+        guard let defaults = UserDefaults(suiteName: appGroupSuiteName) else { return false }
+        return defaults.bool(forKey: debugModeEnabledKey)
+    }
+
+    nonisolated static func liveLiveActivitiesEnabled() -> Bool {
+        guard let defaults = UserDefaults(suiteName: appGroupSuiteName) else { return true }
+        return defaults.object(forKey: liveActivitiesEnabledKey) != nil
+            ? defaults.bool(forKey: liveActivitiesEnabledKey)
+            : true
+    }
 
     // `nonisolated` because UserDefaults reads are thread-safe and
     // these callers (widget timeline provider, intent perform
@@ -280,6 +316,15 @@ class AppSettings {
             return .fahrenheit
         }
         return unit
+    }
+
+    nonisolated static func liveWidgetRefreshInterval() -> WidgetRefreshInterval {
+        guard let defaults = UserDefaults(suiteName: appGroupSuiteName),
+              defaults.object(forKey: widgetRefreshIntervalKey) != nil,
+              let interval = WidgetRefreshInterval(rawValue: defaults.integer(forKey: widgetRefreshIntervalKey)) else {
+            return .fourHours
+        }
+        return interval
     }
 
     nonisolated private static let watchComplicationVINKey = "WatchComplicationVIN"
@@ -339,7 +384,11 @@ class AppSettings {
 
     var widgetRefreshInterval: WidgetRefreshInterval {
         didSet {
-            userDefaults.set(widgetRefreshInterval.rawValue, forKey: widgetRefreshIntervalKey)
+            userDefaults.set(widgetRefreshInterval.rawValue, forKey: Self.widgetRefreshIntervalKey)
+            // Reschedule existing widget timelines so the new interval takes
+            // effect immediately rather than waiting for the old timeline to
+            // expire (BetterBlue#137).
+            WidgetCenter.shared.reloadAllTimelines()
         }
     }
 
@@ -462,19 +511,19 @@ class AppSettings {
     private func handleiCloudChange(changeReason: Int, changedKeys: [String]) {
         BBLogger.info(.app, "iCloud settings changed externally (reason: \(changeReason)): \(changedKeys)")
 
-        // Update stored properties from iCloud values. The didSet
-        // observers on `preferredDistanceUnit` /
-        // `preferredTemperatureUnit` will re-write to App Group
-        // UserDefaults as a side effect — ensuring the local
-        // widget extension picks up cross-device changes too. If
-        // we updated only the in-memory value, the widget process
-        // would still read the old UserDefaults value on its next
-        // timeline reload.
+        // Update stored properties & App Group UserDefaults without writing
+        // back to iCloud KVS, and refresh widgets/Live Activities once.
+        isApplyingExternalSync = true
+        defer { isApplyingExternalSync = false }
+
+        var needsWidgetReload = false
+
         if changedKeys.contains(distanceUnitKey),
            let value = syncStore.string(forKey: distanceUnitKey),
            let unit = Distance.Units(rawValue: value),
            unit != preferredDistanceUnit {
             preferredDistanceUnit = unit
+            needsWidgetReload = true
         }
 
         if changedKeys.contains(temperatureUnitKey),
@@ -482,6 +531,7 @@ class AppSettings {
            let unit = Temperature.Units(rawValue: value),
            unit != preferredTemperatureUnit {
             preferredTemperatureUnit = unit
+            needsWidgetReload = true
         }
 
         if changedKeys.contains(efficiencyUnitKey),
@@ -489,6 +539,10 @@ class AppSettings {
            let unit = EfficiencyUnit(rawValue: value),
            unit != efficiencyUnitChoice {
             efficiencyUnitChoice = unit
+        }
+
+        if needsWidgetReload {
+            refreshWidgetsAndLiveActivities()
         }
     }
 

@@ -74,6 +74,11 @@ Config/Local.xcconfig
 
 # Personal data and secrets
 *.keychain
+*.p8
+*.p12
+*.pem
+.env
+.env.*
 secrets.plist
 config.plist
 UserDefaults.plist

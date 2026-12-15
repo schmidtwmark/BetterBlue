@@ -40,12 +40,10 @@ struct BetterBlueApp: App {
         // Configure BetterBlueKit to use OSLog via AppLogger
         BBLogger.sink = OSLogSink.shared
 
-        // Spin up the CloudKit sync monitor BEFORE creating the
-        // container so we catch the initial `setup` event(s) that
-        // fire as SwiftData wires up its NSPersistentCloudKitContainer.
-        // Without this, the Diagnostics view shows "Last setup:
-        // never" even on a healthy launch.
-        Task { @MainActor in _ = CloudKitSyncMonitor.shared }
+        // Spin up the CloudKit sync monitor synchronously BEFORE creating the
+        // container so we catch the initial `setup` event(s) that fire as
+        // SwiftData wires up its NSPersistentCloudKitContainer.
+        MainActor.assumeIsolated { _ = CloudKitSyncMonitor.shared }
 
         do {
             let container = try createSharedModelContainer()
@@ -90,103 +88,16 @@ struct BetterBlueApp: App {
     }
 
     private func handleDeepLink(_ url: URL) {
-        BBLogger.info(.app, "[SVI] handleDeepLink \(url.absoluteString)")
         guard url.scheme == "betterblue" else { return }
 
         let pathComponents = url.pathComponents.dropFirst() // Drop the leading "/"
 
         if url.host == "vehicle",
            let vin = pathComponents.first {
-            BBLogger.info(.app, "[SVI] handleDeepLink posting .selectVehicle vin=\(vin)")
             NotificationCenter.default.post(
                 name: .selectVehicle,
                 object: vin,
             )
-        } else if url.host == "startClimate",
-                  let vin = pathComponents.first {
-            // Handle climate start from Control Center
-            let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-            let presetId = queryItems?.first(where: { $0.name == "presetId" })?.value.flatMap { UUID(uuidString: $0) }
-            let presetName = queryItems?.first(where: { $0.name == "presetName" })?.value
-            let presetIcon = queryItems?.first(where: { $0.name == "presetIcon" })?.value
-
-            handleStartClimate(vin: vin, presetId: presetId, presetName: presetName, presetIcon: presetIcon)
-        } else if url.host == "startCharge",
-                  let vin = pathComponents.first {
-            // Handle charge start from Control Center
-            handleStartCharge(vin: vin)
-        }
-    }
-
-    /// Resolves the deep-link `ModelContext`. Returns nil when the
-    /// container couldn't be created at launch — in that case the
-    /// app is showing `ContainerFailureView`, so there's nothing
-    /// useful we can do with the deep link anyway.
-    private var deepLinkContext: ModelContext? {
-        if case .ready(let container) = containerResult {
-            return container.mainContext
-        }
-        return nil
-    }
-
-    private func handleStartClimate(vin: String, presetId: UUID?, presetName: String?, presetIcon: String?) {
-        Task { @MainActor in
-            do {
-                guard let context = deepLinkContext else { return }
-
-                var descriptor = FetchDescriptor<BBVehicle>(predicate: #Predicate { $0.vin == vin })
-                descriptor.fetchLimit = 1
-
-                guard let vehicle = try? context.fetch(descriptor).first,
-                      let account = vehicle.account else {
-                    AppLogger.app.error("DeepLink: Vehicle not found for startClimate: \(vin)")
-                    return
-                }
-
-                // Get climate options from preset if available
-                var options: ClimateOptions?
-                if let presetId {
-                    let presetPredicate = #Predicate<ClimatePreset> { $0.id == presetId }
-                    let presetDescriptor = FetchDescriptor(predicate: presetPredicate)
-                    if let preset = try? context.fetch(presetDescriptor).first {
-                        options = preset.climateOptions
-                    }
-                }
-
-                let preset = presetName ?? "default"
-                AppLogger.app.info("DeepLink: Starting climate for \(vehicle.displayName) with preset: \(preset)")
-                try await account.startClimate(
-                    vehicle,
-                    options: options,
-                    modelContext: context,
-                    presetName: presetName,
-                    presetIcon: presetIcon
-                )
-            } catch {
-                AppLogger.app.error("DeepLink: Failed to start climate: \(error)")
-            }
-        }
-    }
-
-    private func handleStartCharge(vin: String) {
-        Task { @MainActor in
-            do {
-                guard let context = deepLinkContext else { return }
-
-                var descriptor = FetchDescriptor<BBVehicle>(predicate: #Predicate { $0.vin == vin })
-                descriptor.fetchLimit = 1
-
-                guard let vehicle = try? context.fetch(descriptor).first,
-                      let account = vehicle.account else {
-                    AppLogger.app.error("DeepLink: Vehicle not found for startCharge: \(vin)")
-                    return
-                }
-
-                AppLogger.app.info("DeepLink: Starting charge for \(vehicle.displayName)")
-                try await account.startCharge(vehicle, modelContext: context)
-            } catch {
-                AppLogger.app.error("DeepLink: Failed to start charge: \(error)")
-            }
         }
     }
 }
@@ -205,14 +116,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         // the app isn't running (the nightly charge check).
         LiveActivityManager.shared.startObservingPushToStartTokens()
 
-        // Request notification permissions and register for remote notifications
+        // Register for remote notifications immediately at launch — silent
+        // background pushes for Live Activity wakeups do not depend on user
+        // alert/sound notification authorization (BetterBlue#138).
+        application.registerForRemoteNotifications()
+
+        // Request user-facing notification permissions asynchronously
         Task {
             let notificationCenter = UNUserNotificationCenter.current()
             let granted = try? await notificationCenter.requestAuthorization(options: [.alert, .sound, .badge])
             AppLogger.push.info("AppDelegate: Notification permissions granted: \(granted ?? false)")
-
-            // Register for remote notifications to receive background wakeups
-            application.registerForRemoteNotifications()
         }
 
         return true
@@ -246,31 +159,43 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         if userInfo["liveActivityWakeup"] != nil {
             AppLogger.push.info("Processing Live Activity wakeup push")
-            Task {
+            runPushWork(deadline: deadline, backgroundTask: backgroundTask, completionHandler: completionHandler) {
                 await LiveActivityManager.shared.handleWakeupPush()
-                // The wakeup's save sets off a CloudKit export.
                 await CloudKitSyncMonitor.shared.waitUntilIdle(deadline: deadline)
-                completionHandler(.newData)
-                backgroundTask.end()
             }
         } else if userInfo["nightlyChargeCheck"] != nil {
             AppLogger.push.info("Processing nightly charge check push")
-            Task {
+            runPushWork(deadline: deadline, backgroundTask: backgroundTask, completionHandler: completionHandler) {
                 await LiveActivityManager.shared.handleNightlyCheckPush()
                 await CloudKitSyncMonitor.shared.waitUntilIdle(deadline: deadline)
-                completionHandler(.newData)
-                backgroundTask.end()
             }
         } else if CKNotification(fromRemoteNotificationDictionary: userInfo) != nil {
-            // A change from another device: Core Data imports it, though
-            // not at once — stay awake until it has.
-            Task {
+            runPushWork(deadline: deadline, backgroundTask: backgroundTask, completionHandler: completionHandler) {
                 await CloudKitSyncMonitor.shared.waitForImport(deadline: deadline)
-                completionHandler(.newData)
-                backgroundTask.end()
             }
         } else {
             completionHandler(.noData)
+            backgroundTask.end()
+        }
+    }
+
+    private func runPushWork(
+        deadline: ContinuousClock.Instant,
+        backgroundTask: BackgroundTask,
+        completionHandler: @escaping (UIBackgroundFetchResult) -> Void,
+        work: @escaping @MainActor () async -> Void
+    ) {
+        let workTask = Task { @MainActor in
+            await work()
+        }
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            workTask.cancel()
+        }
+        Task { @MainActor in
+            await workTask.value
+            timeoutTask.cancel()
+            completionHandler(.newData)
             backgroundTask.end()
         }
     }

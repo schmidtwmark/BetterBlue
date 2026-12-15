@@ -26,6 +26,7 @@ final class MFAFlowState {
     var email: String?
     var phone: String?
     var notifyType: String?
+    var isSendingCode = false
     var isResendingCode = false
     var isVerifying = false
     /// Populated when a send/verify attempt fails. Rendered by the sheet
@@ -36,6 +37,11 @@ final class MFAFlowState {
     private var account: BBAccount?
     private var onSuccess: (() async -> Void)?
     private var onCancel: (() -> Void)?
+    private var activeTask: Task<Void, Never>?
+
+    var brandDisplayName: String {
+        account?.brandEnum.displayName ?? "vehicle"
+    }
 
     var canChangeMethod: Bool {
         email != nil && phone != nil
@@ -60,9 +66,12 @@ final class MFAFlowState {
     ) {
         guard let userInfo = error.userInfo else {
             BBLogger.error(.mfa, "MFA error missing userInfo: \(error)")
+            onCancel?()
             return
         }
 
+        activeTask?.cancel()
+        activeTask = nil
         self.account = account
         self.onSuccess = onSuccess
         self.onCancel = onCancel
@@ -73,9 +82,12 @@ final class MFAFlowState {
         phone = userInfo["phone"]
         code = ""
         actionError = nil
+        isSendingCode = false
+        isResendingCode = false
+        isVerifying = false
         navigationPath = NavigationPath()
 
-        BBLogger.info(.mfa, "MFA flow started - email: \(email ?? "nil"), phone: \(phone ?? "nil")")
+        BBLogger.info(.mfa, "MFA flow started - hasEmail: \(email != nil), hasPhone: \(phone != nil)")
 
         // If only one option, send code directly and show verification
         if phone != nil && email == nil {
@@ -87,16 +99,12 @@ final class MFAFlowState {
             isPresented = true
         } else {
             BBLogger.error(.mfa, "MFA required but no contact options available")
+            onCancel?()
         }
     }
 
     func sendCode(notifyType: String, isResend: Bool = false, showPickerFirst: Bool = true) {
-        // `otpKey` is intentionally NOT required here. Kia USA returns
-        // an otpKey in the initial challenge, but Hyundai Canada only
-        // issues one *after* `mfa/sendotp` runs (i.e. as a result of
-        // the very call we're about to make). The SDK's per-region
-        // `sendMFACode` impls that don't need a pre-existing otpKey
-        // simply ignore the value we pass.
+        guard !isSendingCode && !isResendingCode else { return }
         guard let account, let xid else {
             actionError = ActionError(
                 action: "Start verification",
@@ -107,27 +115,33 @@ final class MFAFlowState {
 
         if isResend {
             isResendingCode = true
+        } else {
+            isSendingCode = true
         }
 
-        Task {
+        activeTask?.cancel()
+        activeTask = Task {
             let method: MFAMethod = notifyType == "EMAIL" ? .email : .sms
             do {
                 try await account.sendMFA(otpKey: otpKey ?? "", xid: xid, method: method)
+                guard !Task.isCancelled else { return }
                 self.notifyType = notifyType
+                self.isSendingCode = false
                 self.isResendingCode = false
                 self.actionError = nil
 
-                if showPickerFirst {
-                    // Navigate from method picker to verification
-                    navigationPath.append(MFANavigationDestination.verification)
-                } else {
-                    // Single option - show sheet and immediately go to verification
-                    isPresented = true
-                    // Small delay to let sheet appear before navigating
-                    try? await Task.sleep(for: .milliseconds(100))
-                    navigationPath.append(MFANavigationDestination.verification)
+                if !isResend {
+                    if showPickerFirst {
+                        navigationPath.append(MFANavigationDestination.verification)
+                    } else {
+                        isPresented = true
+                        try? await Task.sleep(for: .milliseconds(100))
+                        guard !Task.isCancelled else { return }
+                        navigationPath.append(MFANavigationDestination.verification)
+                    }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 let actionName = method == .email
                     ? "Send verification code by email"
                     : "Send verification code by SMS"
@@ -136,8 +150,8 @@ final class MFAFlowState {
                     error: error,
                     accountId: account.id
                 )
+                self.isSendingCode = false
                 self.isResendingCode = false
-                // If we haven't shown the sheet yet, show it now with the error
                 if !isPresented {
                     isPresented = true
                 }
@@ -146,25 +160,23 @@ final class MFAFlowState {
     }
 
     func verify() {
-        // Same rationale as `sendCode`: regions that issue otpKey
-        // mid-flow (Hyundai Canada) keep it stashed inside the SDK
-        // client, not in this view-model. Accept a missing otpKey at
-        // the iOS layer; the per-region SDK enforces what it actually
-        // needs.
-        guard let account, let xid else { return }
+        guard !isVerifying, let account, let xid else { return }
 
         isVerifying = true
         actionError = nil
 
-        Task {
+        activeTask?.cancel()
+        activeTask = Task {
             do {
                 try await account.verifyMFA(otpKey: otpKey ?? "", xid: xid, otp: code)
+                guard !Task.isCancelled else { return }
                 isPresented = false
                 navigationPath = NavigationPath()
                 code = ""
                 isVerifying = false
                 await onSuccess?()
             } catch {
+                guard !Task.isCancelled else { return }
                 isVerifying = false
                 actionError = ActionError(
                     action: "Verify code",
@@ -176,10 +188,14 @@ final class MFAFlowState {
     }
 
     func cancel() {
+        activeTask?.cancel()
+        activeTask = nil
         isPresented = false
         navigationPath = NavigationPath()
         code = ""
         actionError = nil
+        isSendingCode = false
+        isResendingCode = false
         isVerifying = false
         onCancel?()
     }
@@ -213,7 +229,7 @@ struct MFAMethodPickerView: View {
     var body: some View {
         Form {
             Section {
-                Text("Your Kia account requires verification. Select where to send the code.")
+                Text("Your \(state.brandDisplayName) account requires verification. Select where to send the code.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             } header: {
@@ -235,8 +251,13 @@ struct MFAMethodPickerView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
+                            if state.isSendingCode {
+                                Spacer()
+                                ProgressView()
+                            }
                         }
                     }
+                    .disabled(state.isSendingCode)
                 }
 
                 if let email = state.email {
@@ -253,8 +274,13 @@ struct MFAMethodPickerView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
+                            if state.isSendingCode {
+                                Spacer()
+                                ProgressView()
+                            }
                         }
                     }
+                    .disabled(state.isSendingCode)
                 }
             } header: {
                 Text("Send Code To")

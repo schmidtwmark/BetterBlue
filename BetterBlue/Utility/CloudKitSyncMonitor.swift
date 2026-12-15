@@ -174,11 +174,17 @@ final class CloudKitSyncMonitor {
         let clock = ContinuousClock()
         let pushArrived = Date()
         let startBy = min(deadline, clock.now + startTimeout)
-        while clock.now < startBy,
+        while !Task.isCancelled,
+              clock.now < startBy,
               !liveEvents.contains(where: { $0.type == .import }),
               (lastImport?.date ?? .distantPast) < pushArrived {
-            try? await Task.sleep(for: .milliseconds(250))
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
         }
+        guard !Task.isCancelled else { return }
         await waitUntilIdle(deadline: deadline)
     }
 
@@ -192,9 +198,17 @@ final class CloudKitSyncMonitor {
     /// "idle" is believed.
     func waitUntilIdle(grace: Duration = .seconds(1), deadline: ContinuousClock.Instant) async {
         let clock = ContinuousClock()
-        try? await Task.sleep(until: min(deadline, clock.now + grace), clock: clock)
-        while !isIdle, clock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(250))
+        do {
+            try await Task.sleep(until: min(deadline, clock.now + grace), clock: clock)
+        } catch {
+            return
+        }
+        while !Task.isCancelled, !isIdle, clock.now < deadline {
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
         }
     }
 

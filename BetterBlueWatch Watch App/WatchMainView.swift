@@ -212,10 +212,10 @@ struct WatchVehicleCarouselView: View {
                 .scrollTargetBehavior(.paging)
                 .onScrollGeometryChange(for: Double.self) { geometry in
                     let pageWidth = geometry.containerSize.width
-                    let offset = geometry.contentOffset.x / pageWidth
-                    return offset
-                } action: { offset, _ in
-                    scrollOffset = offset
+                    guard pageWidth > 0 else { return 0 }
+                    return geometry.contentOffset.x / pageWidth
+                } action: { _, newOffset in
+                    scrollOffset = newOffset
                 }
             }
         }

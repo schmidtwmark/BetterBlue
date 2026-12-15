@@ -13,7 +13,7 @@
 		<string>CloudKit</string>
 	</array>
 	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
-	<string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
+	<string>$(TeamIdentifierPrefix)$(BB_BUNDLE_ID_PREFIX).BetterBlue</string>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>$(BB_APP_GROUP)</string>

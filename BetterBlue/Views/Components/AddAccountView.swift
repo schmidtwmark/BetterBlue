@@ -139,16 +139,7 @@ struct AddAccountView: View {
                         await addAccount()
                     }
                 }
-                .disabled(
-                    username.isEmpty
-                        || password.isEmpty && refreshToken.isEmpty
-                        || (selectedBrand != .kia
-                            && selectedBrand != .fake
-                            && pin.isEmpty)
-                        || !isSupportedSelection
-                        || isDuplicate
-                        || isLoading
-                )
+                .disabled(!canSubmit)
             }
         }
         .disabled(isLoading)
@@ -199,6 +190,9 @@ struct AddAccountView: View {
                 }
             }
             .onChange(of: selectedBrand) { _, newValue in
+                if !(newValue == .hyundai && selectedRegion == .europe) {
+                    useToken = false
+                }
                 if newValue == .fake && username.isEmpty && password.isEmpty {
                     username = "fake-\(UUID().uuidString.prefix(8).lowercased())@betterblue.com"
                     password = "betterblue"
@@ -213,6 +207,11 @@ struct AddAccountView: View {
                     }
                 }
                 .pickerStyle(MenuPickerStyle())
+                .onChange(of: selectedRegion) { _, newRegion in
+                    if !(selectedBrand == .hyundai && newRegion == .europe) {
+                        useToken = false
+                    }
+                }
             }
         } header: {
             Text("Service Configuration")
@@ -243,7 +242,7 @@ struct AddAccountView: View {
                     .focused($focusedField, equals: .username)
                     .submitLabel(.next)
                     .onSubmit {
-                        focusedField = .password
+                        focusedField = useToken ? .refreshToken : .password
                     }
             }
 
@@ -391,17 +390,28 @@ struct AddAccountView: View {
         }
     }
 
+    private var canSubmit: Bool {
+        let hasActiveCredential = useToken ? !refreshToken.isEmpty : !password.isEmpty
+        let hasRequiredPin = !requiresPin(brand: selectedBrand, region: selectedRegion) || !pin.isEmpty
+        return !username.isEmpty
+            && hasActiveCredential
+            && hasRequiredPin
+            && isSupportedSelection
+            && !isDuplicate
+            && !isLoading
+    }
+
     private func addAccount() async {
         // The Return-key paths call this directly, bypassing the
-        // disabled Add button.
-        guard isSupportedSelection, !isDuplicate else { return }
+        // disabled Add button — enforce the exact same validation.
+        guard canSubmit else { return }
         isLoading = true
         saveError = nil
 
         let bbAccount = BBAccount(
             username: username,
-            password: password,
-            refreshToken: refreshToken,
+            password: useToken ? "" : password,
+            refreshToken: useToken ? refreshToken : "",
             pin: pin,
             brand: selectedBrand,
             region: selectedRegion
@@ -464,8 +474,10 @@ struct AddAccountView: View {
             for fakeVehicle in fakeVehicles {
                 fakeVehicle.accountId = account.id
                 BBLogger.debug(.app, "AddAccountView: Inserting vehicle \(fakeVehicle.vin)")
-                modelContext.insert(fakeVehicle)
-                account.vehicles?.append(fakeVehicle)
+                if fakeVehicle.modelContext == nil {
+                    modelContext.insert(fakeVehicle)
+                }
+                fakeVehicle.account = account
             }
             try modelContext.save()
 
@@ -476,6 +488,10 @@ struct AddAccountView: View {
                 dismiss()
             }
         } catch {
+            // Roll back the inserted account on loadVehicles failure so
+            // `isDuplicate` doesn't lock out retrying.
+            modelContext.delete(account)
+            try? modelContext.save()
             await MainActor.run {
                 saveError = ActionError(
                     action: "Load vehicles",

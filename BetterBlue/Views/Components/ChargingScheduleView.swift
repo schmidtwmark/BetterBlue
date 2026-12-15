@@ -148,8 +148,14 @@ struct ChargingScheduleContent: View {
     private func refresh() async {
         guard let account = vehicle.account else { return }
         isRefreshing = true
+        saveError = nil
         defer { isRefreshing = false }
-        try? await account.fetchAndUpdateVehicleStatus(for: vehicle, modelContext: modelContext)
+        do {
+            try await account.fetchAndUpdateVehicleStatus(for: vehicle, modelContext: modelContext)
+        } catch {
+            guard !(error is CancellationError) else { return }
+            saveError = ActionError(action: "Refresh charging schedule", error: error, accountId: account.id)
+        }
     }
 
     @MainActor

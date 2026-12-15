@@ -223,8 +223,12 @@ struct MainView: View {
                 }
             }
             .task {
-                while true {
-                    try? await Task.sleep(for: .seconds(60))
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: .seconds(60))
+                    } catch {
+                        break
+                    }
                     // Skip refresh when backgrounded to avoid 0xdead10cc crashes
                     // from holding SQLite file locks during suspension
                     guard scenePhase == .active else { continue }
@@ -911,9 +915,7 @@ extension MainView {
                     try? modelContext.save()
 
                     await MainActor.run {
-                        WidgetCenter.shared.reloadTimelines(
-                            ofKind: "BetterBlueWidget",
-                        )
+                        WidgetCenter.shared.reloadAllTimelines()
                     }
                 }
 

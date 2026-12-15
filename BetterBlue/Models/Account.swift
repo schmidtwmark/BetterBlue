@@ -40,7 +40,9 @@ class BBAccount {
     @Transient
     private var cachedAuthToken: AuthToken?
     @Transient
-    private var modelContextForMFA: ModelContext?
+    private var activeInitializeTask: Task<Void, any Error>?
+    @Transient
+    private var activeReauthTask: Task<Void, any Error>?
     /// The MFA challenge the last `login()` raised, until it's verified.
     /// While it's set, the stored token is the dead session that forced
     /// that login, so every request entry point goes through `initialize`
@@ -124,8 +126,29 @@ extension BBAccount {
 
     @MainActor
     func initialize(modelContext: ModelContext, deviceType: DeviceType?) async throws {
-        self.modelContextForMFA = modelContext
+        // Coalesce concurrent initializations when no specific deviceType override
+        // is requested so parallel refreshes don't race on login/registerDevice.
+        if deviceType == nil, let existingTask = activeInitializeTask {
+            try await existingTask.value
+            return
+        }
 
+        let task = Task<Void, any Error> { @MainActor in
+            try await performInitialize(modelContext: modelContext, deviceType: deviceType)
+        }
+        if deviceType == nil {
+            activeInitializeTask = task
+        }
+        defer {
+            if deviceType == nil {
+                activeInitializeTask = nil
+            }
+        }
+        try await task.value
+    }
+
+    @MainActor
+    private func performInitialize(modelContext: ModelContext, deviceType: DeviceType?) async throws {
         // If MFA is pending, throw that error instead of trying to use a stale token
         if let mfaError = pendingMFAError {
             BBLogger.info(.auth, "BBAccount: MFA is pending, re-throwing MFA error")
@@ -141,17 +164,16 @@ extension BBAccount {
                 HTTPLogSinkManager.shared.createLogSink()
             }
 
-            // Hand the API client a way to write back any rotated
-            // rmToken. We can't capture `self` directly — `BBAccount`
-            // is a SwiftData @Model and the closure outlives this
-            // method — so the callback re-fetches the account by id
-            // and persists the new value through the same context.
+            // Capture only the container (not the caller's ModelContext) to avoid
+            // a ModelContext <-> BBAccount retain cycle across per-wakeup contexts.
             let accountId = id
+            let container = modelContext.container
             let onRotate: @MainActor @Sendable (String) -> Void = { newToken in
+                let context = ModelContext(container)
                 let descriptor = FetchDescriptor<BBAccount>(
                     predicate: #Predicate { $0.id == accountId }
                 )
-                guard let account = try? modelContext.fetch(descriptor).first else {
+                guard let account = try? context.fetch(descriptor).first else {
                     BBLogger.warning(
                         .auth,
                         "BBAccount: rmToken rotated but matching account not found"
@@ -161,7 +183,7 @@ extension BBAccount {
                 guard account.rememberMeToken != newToken else { return }
                 account.rememberMeToken = newToken
                 do {
-                    try modelContext.save()
+                    try context.save()
                     BBLogger.info(.auth, "BBAccount: persisted rotated rmToken")
                 } catch {
                     BBLogger.error(.auth, "BBAccount: failed to save rotated rmToken: \(error)")
@@ -180,9 +202,10 @@ extension BBAccount {
                 logSink: logSink,
                 rememberMeToken: rememberMeToken,
                 deviceId: deviceId,
-                onRememberMeTokenRotated: onRotate
+                onRememberMeTokenRotated: onRotate,
+                onRefreshTokenRotated: refreshTokenRotationHandler(container: container)
             )
-            api = createAPIClient(configuration: configuration)
+            api = try createAPIClient(configuration: configuration)
         }
 
         // Check if we have a valid persisted token
@@ -213,7 +236,7 @@ extension BBAccount {
             authToken = try await api.login()
 
             // persist refresh token in Account (can be used for login when token expired)
-            if let token = authToken {
+            if let token = authToken, !token.refreshToken.isEmpty {
                 refreshToken = token.refreshToken
             }
 
@@ -224,6 +247,35 @@ extension BBAccount {
             // Store MFA error so other parallel operations know MFA is required
             pendingMFAError = error
             throw error
+        }
+    }
+
+    @MainActor
+    private func refreshTokenRotationHandler(container: ModelContainer) -> @MainActor @Sendable (String) -> Void {
+        let accountID = id
+        return { [weak self] token in
+            guard !token.isEmpty else { return }
+            do {
+                if let account = self, let context = account.modelContext {
+                    guard !account.isDeleted else { return }
+                    guard account.refreshToken != token else { return }
+                    account.refreshToken = token
+                    try context.save()
+                } else if let account = self, account.modelContext == nil {
+                    // Account creation and credential checks run before SwiftData insertion.
+                    account.refreshToken = token
+                } else {
+                    // Kit can finish a rotation after its caller has been cancelled.
+                    let context = ModelContext(container)
+                    let descriptor = FetchDescriptor<BBAccount>(predicate: #Predicate { $0.id == accountID })
+                    guard let account = try context.fetch(descriptor).first else { return }
+                    guard account.refreshToken != token else { return }
+                    account.refreshToken = token
+                    try context.save()
+                }
+            } catch {
+                BBLogger.error(.auth, "BBAccount: failed to save rotated refresh token: \(error)")
+            }
         }
     }
 
@@ -240,7 +292,7 @@ extension BBAccount {
     /// token (the EU accounts' long-lived credential) are preserved.
     @MainActor
     func resetSession(modelContext: ModelContext) async throws {
-        BBLogger.info(.auth, "BBAccount: resetting session for \(username)")
+        BBLogger.info(.auth, "BBAccount: resetting session")
         authToken = nil
         api = nil
         pendingMFAError = nil
@@ -257,7 +309,7 @@ extension BBAccount {
 
     @MainActor
     func sendMFA(otpKey: String, xid: String, method: MFAMethod = .sms) async throws {
-        BBLogger.info(.mfa, "BBAccount: sendMFA requested for \(username)")
+        BBLogger.info(.mfa, "BBAccount: sendMFA requested")
 
         // Don't re-initialize during MFA flow - that would trigger a new login and reset the otpKey
         // The API should already be initialized from the initial login attempt that triggered MFA
@@ -304,6 +356,9 @@ extension BBAccount {
         // Use the same API client - don't re-initialize as that would trigger another login
         let finalAuthToken = try await actualApi.completeMFALogin(sid: verifyOTPSid, rmToken: newRememberMeToken)
         self.authToken = finalAuthToken
+        if !finalAuthToken.refreshToken.isEmpty {
+            self.refreshToken = finalAuthToken.refreshToken
+        }
         // Clear pending MFA error now that MFA is complete
         self.pendingMFAError = nil
 
@@ -313,7 +368,7 @@ extension BBAccount {
         // — lives on this model, and waiting for an autosave risks losing it
         // if the app is killed after the user dismisses the MFA sheet
         // (BetterBlue#95).
-        if let modelContext = modelContextForMFA {
+        if let modelContext = self.modelContext {
             do {
                 try modelContext.save()
             } catch {
@@ -321,7 +376,7 @@ extension BBAccount {
             }
         }
 
-        BBLogger.info(.api, "BBAccount: MFA complete - final session: \(finalAuthToken.accessToken.prefix(20))...")
+        BBLogger.info(.api, "BBAccount: MFA complete")
     }
 
     /// Determines if an error should trigger a full re-authentication.
@@ -354,41 +409,54 @@ extension BBAccount {
 
     @MainActor
     private func handleAPIError(_ error: APIError, modelContext: ModelContext) async throws {
-        // A request that went out before a parallel login hit an MFA
-        // challenge. Surface the challenge instead of re-initializing:
-        // dropping `api` would discard the client holding the challenge's
-        // state, and verifying would then fail with "API not initialized".
-        if let pendingMFAError {
-            throw pendingMFAError
+        // Coalesce concurrent re-authentications so parallel failures don't
+        // destroy each other's newly created API client or trigger duplicate logins.
+        if let existingReauth = activeReauthTask {
+            try await existingReauth.value
+            return
         }
 
-        BBLogger.info(.api, "BBAccount: API error (\(error.errorType)) detected, performing full re-initialization...")
+        let task = Task<Void, any Error> { @MainActor in
+            // A request that went out before a parallel login hit an MFA
+            // challenge. Surface the challenge instead of re-initializing:
+            // dropping `api` would discard the client holding the challenge's
+            // state, and verifying would then fail with "API not initialized".
+            if let pendingMFAError {
+                throw pendingMFAError
+            }
 
-        clearAPICache()
-        self.api = nil
-        self.authToken = nil
+            BBLogger.info(.api, "BBAccount: API error (\(error.errorType)) detected, performing full re-initialization...")
 
-        // Deliberately KEEP `deviceId` and `rememberMeToken` here. They are not
-        // session artifacts — they are the device-trust anchors that let an
-        // MFA-gated backend recognize this install and skip the OTP challenge:
-        // Hyundai Canada matches the `deviceid` header (its only mechanism —
-        // the region has no refresh endpoint, so every re-login is a password
-        // login and an unrecognized device answers with errorCode 7110), and
-        // Kia USA sends `rememberMeToken` as the `rmtoken` login header.
-        // Clearing them on a routine session expiry made every re-auth look
-        // like a brand-new device, so Canadian users were re-verifying MFA on
-        // each launch (BetterBlue#95). Only the explicit user-initiated
-        // `resetSession()` drops them. If a trust anchor really is dead the
-        // backend says so by challenging, which is the correct outcome.
+            clearAPICache()
+            self.api = nil
+            self.authToken = nil
+
+            // Deliberately KEEP `deviceId` and `rememberMeToken` here (BetterBlue#95).
+            try await initialize(modelContext: modelContext)
+
+            guard let api, let authToken else {
+                throw APIError.failedRetryLogin()
+            }
+            let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
+            updateVehicles(vehicles: fetchedVehicles)
+
+            BBLogger.info(.api, "BBAccount: Re-initialization complete")
+        }
+        activeReauthTask = task
+        defer { activeReauthTask = nil }
+        try await task.value
+    }
+
+    @MainActor
+    private func ensureAuthenticated(modelContext: ModelContext) async throws -> (any APIClientProtocol, AuthToken) {
+        if pendingMFAError == nil, let api, let authToken, authToken.isValid {
+            return (api, authToken)
+        }
         try await initialize(modelContext: modelContext)
-
         guard let api, let authToken else {
             throw APIError.failedRetryLogin()
         }
-        let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
-        updateVehicles(vehicles: fetchedVehicles)
-
-        BBLogger.info(.api, "BBAccount: Re-initialization complete")
+        return (api, authToken)
     }
 
     @MainActor
@@ -409,21 +477,14 @@ extension BBAccount {
 extension BBAccount {
     @MainActor
     func loadVehicles(modelContext: ModelContext) async throws {
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await loadVehicles(modelContext: modelContext)
-        }
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
 
         do {
             let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
             updateVehicles(vehicles: fetchedVehicles)
         } catch let error as APIError where shouldReauthenticate(for: error) {
+            // `handleAPIError` already re-authenticates, fetches vehicles, and calls `updateVehicles`.
             try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
-            }
-            let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
-            updateVehicles(vehicles: fetchedVehicles)
         }
     }
 
@@ -436,22 +497,25 @@ extension BBAccount {
     func fetchVehicleStatus(
         for bbVehicle: BBVehicle,
         modelContext: ModelContext,
-        cached: Bool = true
+        cached: Bool = true,
+        allowVehicleKeyRefresh: Bool = true,
+        updateLiveActivity: Bool = true
     ) async throws -> VehicleStatus {
-        // Callers get here after awaits of their own, and the recursive
-        // calls below after `initialize`/`loadVehicles` — either of which
-        // can delete this vehicle (see `BBVehicle.isLive`).
         guard bbVehicle.isLive else { throw CancellationError() }
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await fetchVehicleStatus(for: bbVehicle, modelContext: modelContext, cached: cached)
-        }
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
+        guard bbVehicle.isLive else { throw CancellationError() }
 
-        // For Kia vehicles, ensure vehicleKey is populated by refreshing if needed
-        if brandEnum == .kia && regionEnum != .europe && bbVehicle.vehicleKey == nil {
+        // For Kia vehicles, ensure vehicleKey is populated by refreshing once if needed
+        if allowVehicleKeyRefresh && brandEnum == .kia && regionEnum != .europe && bbVehicle.vehicleKey == nil {
             BBLogger.debug(.api, "BBAccount: Kia vehicle missing vehicleKey, fetching fresh data...")
             try await loadVehicles(modelContext: modelContext)
-            return try await fetchVehicleStatus(for: bbVehicle, modelContext: modelContext, cached: cached)
+            return try await fetchVehicleStatus(
+                for: bbVehicle,
+                modelContext: modelContext,
+                cached: cached,
+                allowVehicleKeyRefresh: false,
+                updateLiveActivity: updateLiveActivity
+            )
         }
 
         let vehicle = try bbVehicle.liveVehicle()
@@ -463,11 +527,14 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
-
-            status = try await api.fetchVehicleStatus(for: vehicle, authToken: authToken, cached: cached)
+            // Re-snapshot vehicle after handleAPIError refreshed vehicleKey/metadata.
+            let refreshedVehicle = try bbVehicle.liveVehicle()
+            status = try await api.fetchVehicleStatus(for: refreshedVehicle, authToken: authToken, cached: cached)
         }
         guard bbVehicle.isLive else { throw CancellationError() }
-        LiveActivityManager.shared.updateActivity(for: bbVehicle, status: status, modelContext: modelContext)
+        if updateLiveActivity {
+            LiveActivityManager.shared.updateActivity(for: bbVehicle, status: status, modelContext: modelContext)
+        }
         return status
     }
 
@@ -520,12 +587,32 @@ extension BBAccount {
         let status = try await fetchVehicleStatus(for: vehicle, modelContext: modelContext, cached: cached)
         guard vehicle.isLive else { throw CancellationError() }
         vehicle.updateStatus(with: status)
+        // Manually-created ModelContexts (App Intents, widgets, background
+        // wakeups) have autosave disabled by default — persist the updated
+        // status/odometer immediately so subsequent Shortcut steps and widget
+        // reads see fresh data instead of dropping the writes on context
+        // deallocation (BetterBlue#128).
+        do {
+            try modelContext.save()
+        } catch {
+            BBLogger.error(.api, "BBAccount: Failed to save updated vehicle status: \(error)")
+        }
     }
 
     @MainActor
     func updateVehicles(vehicles: [Vehicle]) {
         guard let modelContext else {
             BBLogger.error(.api, "BBAccount: Model context not available for updating vehicles")
+            return
+        }
+
+        // Guard against a transient empty API response wiping every stored
+        // vehicle (and cascade-deleting all custom names and climate presets).
+        if vehicles.isEmpty && !safeVehicles.isEmpty {
+            BBLogger.warning(
+                .api,
+                "BBAccount: API returned 0 vehicles while \(safeVehicles.count) exist locally — preserving local vehicles"
+            )
             return
         }
 
@@ -538,11 +625,10 @@ extension BBAccount {
             maxSortOrder = max(maxSortOrder, bbVehicle.sortOrder)
         }
 
-        // Track which vehicles we've processed and create new ones
+        // Track which vehicles we've processed
         var processedVINs = Set<String>()
-        var newVehiclesToAdd: [BBVehicle] = []
 
-        // First pass: Update existing vehicles and track new ones
+        // First pass: Update existing vehicles and insert new ones
         for (index, vehicle) in vehicles.enumerated() {
             processedVINs.insert(vehicle.vin)
 
@@ -561,38 +647,20 @@ extension BBAccount {
                 }
                 existingBBVehicle.modelYear = vehicle.modelYear
                 existingBBVehicle.vehicleKey = vehicle.vehicleKey
-                // EU picks CCS2 vs legacy command bodies from this flag.
-                // It used to be set only when the row was created, so
-                // cars added before the CCS2 parse fix (`!= 0`, was
-                // `== 1`) kept a stale `false` and every command went to
-                // the legacy v1 endpoints — climate included, with its
-                // duration in the legacy `igniOnDuration` slot instead
-                // of the CCS2 `ignitionDuration`.
                 existingBBVehicle.maybeMarketOptions = vehicle.marketOptions
             } else {
-                // Create new vehicle
+                // Create new vehicle; setting `bbVehicle.account = self`
+                // updates the inverse `self.vehicles` relationship automatically.
                 let bbVehicle = BBVehicle(from: vehicle)
                 bbVehicle.sortOrder = maxSortOrder + index + 1
                 modelContext.insert(bbVehicle)
                 bbVehicle.account = self
-                newVehiclesToAdd.append(bbVehicle)
             }
         }
 
         // Second pass: Remove vehicles that no longer exist
         for bbVehicle in safeVehicles.reversed() where !processedVINs.contains(bbVehicle.vin) {
             modelContext.delete(bbVehicle)
-            if let vehicles = self.vehicles, let index = vehicles.firstIndex(of: bbVehicle) {
-                self.vehicles?.remove(at: index)
-            }
-        }
-
-        // Third pass: Add any new vehicles to the relationship
-        for newVehicle in newVehiclesToAdd {
-            if self.vehicles == nil {
-                self.vehicles = []
-            }
-            self.vehicles?.append(newVehicle)
         }
 
         // Mark the list as fresh — drives the staleness check in
@@ -636,9 +704,8 @@ extension BBAccount {
         climatePresetIcon: String? = nil,
         allowAuthRetry: Bool = true
     ) async throws {
-        // Re-entered after `initialize` below, which can delete the vehicle.
         guard bbVehicle.isLive else { throw CancellationError() }
-        guard pendingMFAError == nil, let api, let authToken else {
+        guard pendingMFAError == nil, let api, let authToken, authToken.isValid else {
             try await initialize(modelContext: modelContext)
             // Re-entering with a freshly-initialized session: a subsequent auth
             // failure is genuine, so don't let this path stack another retry on
@@ -668,23 +735,6 @@ extension BBAccount {
             BBLogger.debug(.api, "BBAccount: Updated vehicleKey for VIN: \(bbVehicle.vin)")
         }
 
-        // Start Live Activity monitoring for long-running commands
-        let activityType: LiveActivityType = switch command {
-        case .startClimate: .climate
-        case .startCharge: .charging
-        default: .none
-        }
-
-        if activityType != .none {
-            LiveActivityManager.shared.startCommandActivity(
-                for: bbVehicle,
-                type: activityType,
-                modelContext: modelContext,
-                climatePresetName: climatePresetName,
-                climatePresetIcon: climatePresetIcon
-            )
-        }
-
         let vehicle = try bbVehicle.liveVehicle()
         do {
             try await api.sendCommand(for: vehicle, command: command, authToken: authToken)
@@ -694,7 +744,27 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
-            try await api.sendCommand(for: vehicle, command: command, authToken: authToken)
+            let refreshedVehicle = try bbVehicle.liveVehicle()
+            try await api.sendCommand(for: refreshedVehicle, command: command, authToken: authToken)
+        }
+
+        // Start Live Activity monitoring after the command is accepted so a
+        // rejected command doesn't spawn an activity and post-command polling
+        // doesn't race ahead of the command itself (BetterBlue#132).
+        let activityType: LiveActivityType = switch command {
+        case .startClimate: .climate
+        case .startCharge: .charging
+        default: .none
+        }
+
+        if activityType != .none, bbVehicle.isLive {
+            LiveActivityManager.shared.startCommandActivity(
+                for: bbVehicle,
+                type: activityType,
+                modelContext: modelContext,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon
+            )
         }
     }
 
@@ -733,7 +803,7 @@ extension BBAccount {
                 resolvedPresetName = resolvedPresetName ?? firstPreset.name
                 resolvedPresetIcon = resolvedPresetIcon ?? firstPreset.iconName
             } else {
-                climateOptions = ClimateOptions(preferredUnits: AppSettings.shared.preferredTemperatureUnit)
+                climateOptions = ClimateOptions(preferredUnits: AppSettings.liveTemperatureUnit())
             }
         }
 
@@ -792,11 +862,7 @@ extension BBAccount {
     /// Fetches EV trip summaries for a vehicle. Returns nil if the API doesn't support this feature.
     @MainActor
     func fetchEVTripSummary(for bbVehicle: BBVehicle, modelContext: ModelContext) async throws -> [EVTripSummary]? {
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await fetchEVTripSummary(for: bbVehicle, modelContext: modelContext)
-        }
-
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
         do {
@@ -806,7 +872,8 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
-            return try await api.fetchEVTripSummary(for: vehicle, authToken: authToken)
+            let refreshedVehicle = try bbVehicle.liveVehicle()
+            return try await api.fetchEVTripSummary(for: refreshedVehicle, authToken: authToken)
         }
     }
 
@@ -814,11 +881,7 @@ extension BBAccount {
     /// doesn't support this feature (only Hyundai Europe today).
     @MainActor
     func fetchEVTripInfo(for bbVehicle: BBVehicle, date: Date, modelContext: ModelContext) async throws -> [EVTripInfo]? {
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await fetchEVTripInfo(for: bbVehicle, date: date, modelContext: modelContext)
-        }
-
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
         do {
@@ -828,7 +891,8 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
-            return try await api.fetchEVTripInfo(for: vehicle, authToken: authToken, date: date)
+            let refreshedVehicle = try bbVehicle.liveVehicle()
+            return try await api.fetchEVTripInfo(for: refreshedVehicle, authToken: authToken, date: date)
         }
     }
 
@@ -850,11 +914,7 @@ extension BBAccount {
     /// cameras, shoots, and uploads, which takes a few minutes.
     @MainActor
     func requestSurroundViewCapture(for bbVehicle: BBVehicle, modelContext: ModelContext) async throws {
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await requestSurroundViewCapture(for: bbVehicle, modelContext: modelContext)
-        }
-
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
         do {
@@ -864,7 +924,8 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
-            try await api.requestSurroundViewCapture(for: vehicle, authToken: authToken)
+            let refreshedVehicle = try bbVehicle.liveVehicle()
+            try await api.requestSurroundViewCapture(for: refreshedVehicle, authToken: authToken)
         }
     }
 
@@ -875,11 +936,7 @@ extension BBAccount {
         for bbVehicle: BBVehicle,
         modelContext: ModelContext
     ) async throws -> [SurroundViewCapture] {
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await fetchSurroundViewCaptures(for: bbVehicle, modelContext: modelContext)
-        }
-
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
         do {
@@ -889,7 +946,8 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
-            return try await api.fetchSurroundViewCaptures(for: vehicle, authToken: authToken)
+            let refreshedVehicle = try bbVehicle.liveVehicle()
+            return try await api.fetchSurroundViewCaptures(for: refreshedVehicle, authToken: authToken)
         }
     }
 
@@ -902,15 +960,7 @@ extension BBAccount {
         bbVehicle: BBVehicle,
         modelContext: ModelContext
     ) async throws -> SurroundViewCapture {
-        guard pendingMFAError == nil, let api, let authToken else {
-            try await initialize(modelContext: modelContext)
-            return try await fetchSurroundViewImagery(
-                for: capture,
-                bbVehicle: bbVehicle,
-                modelContext: modelContext
-            )
-        }
-
+        let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
         do {
@@ -924,9 +974,10 @@ extension BBAccount {
             guard let api = self.api, let authToken = self.authToken else {
                 throw APIError.failedRetryLogin()
             }
+            let refreshedVehicle = try bbVehicle.liveVehicle()
             return try await api.fetchSurroundViewImagery(
                 for: capture,
-                vehicle: vehicle,
+                vehicle: refreshedVehicle,
                 authToken: authToken
             )
         }
@@ -975,9 +1026,19 @@ extension BBAccount {
     @MainActor
     static func updateAccount(_ account: BBAccount, password: String, pin: String,
                               refreshToken: String, modelContext: ModelContext) {
+        let authCredentialsChanged = account.password != password || account.refreshToken != refreshToken
         account.password = password
         account.pin = pin
         account.refreshToken = refreshToken
+
+        // Drop the live APIClient so updated PIN / password / refreshToken
+        // take effect immediately instead of waiting for app restart.
+        account.clearAPICache()
+        account.api = nil
+        if authCredentialsChanged {
+            account.authToken = nil
+            account.pendingMFAError = nil
+        }
 
         do {
             try modelContext.save()
@@ -1006,8 +1067,7 @@ extension BBAccount {
 
 extension BBAccount: Encodable {
     enum CodingKeys: String, CodingKey {
-        case id, username, password, refreshToken, pin, brand, region, dateCreated
-        case rememberMeToken, serializedAuthToken, vehicles
+        case id, username, brand, region, dateCreated, vehicles
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1015,14 +1075,9 @@ extension BBAccount: Encodable {
 
         try container.encode(id, forKey: .id)
         try container.encode(username, forKey: .username)
-        try container.encode(password, forKey: .password)
-        try container.encode(refreshToken, forKey: .refreshToken)
-        try container.encode(pin, forKey: .pin)
         try container.encode(brand, forKey: .brand)
         try container.encode(region, forKey: .region)
         try container.encode(dateCreated, forKey: .dateCreated)
-        try container.encodeIfPresent(rememberMeToken, forKey: .rememberMeToken)
-        try container.encodeIfPresent(serializedAuthToken, forKey: .serializedAuthToken)
         try container.encode(safeVehicles, forKey: .vehicles)
     }
 }

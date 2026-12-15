@@ -18,6 +18,7 @@ struct HTTPLogView: View {
     @State private var selectedRequestTypes: Set<HTTPRequestType> = Set(HTTPRequestType.allCases)
     @State private var selectedDeviceTypes: Set<DeviceType> = Set(DeviceType.allCases)
     @State private var selectedAccountIds: Set<UUID> = []
+    @State private var hasInitializedAccountFilter = false
     @State private var showingFilterSheet = false
     @Namespace private var fallbackTransition
 
@@ -30,7 +31,9 @@ struct HTTPLogView: View {
         allLogs.filter { bbLog in
             let requestTypeMatch = selectedRequestTypes.contains(bbLog.log.requestType)
             let deviceTypeMatch = selectedDeviceTypes.contains(bbLog.deviceType)
-            let accountMatch = selectedAccountIds.isEmpty || selectedAccountIds.contains(bbLog.log.accountId)
+            let accountMatch = !hasInitializedAccountFilter
+                ? (accountId == nil || bbLog.log.accountId == accountId)
+                : selectedAccountIds.contains(bbLog.log.accountId)
 
             return requestTypeMatch && deviceTypeMatch && accountMatch
         }
@@ -82,15 +85,20 @@ struct HTTPLogView: View {
             )
         }
         .onAppear {
-            // If opened for a specific account, pre-filter to that account
-            if let accountId = accountId, selectedAccountIds.isEmpty {
-                selectedAccountIds = [accountId]
+            if !hasInitializedAccountFilter {
+                if let accountId {
+                    selectedAccountIds = [accountId]
+                } else {
+                    selectedAccountIds = Set(allAccounts.map(\.id))
+                }
+                hasInitializedAccountFilter = true
             }
         }
     }
 
     private func clearAllLogs() {
-        for bbLog in allLogs {
+        let targets = accountId != nil ? allLogs.filter { $0.log.accountId == accountId } : allLogs
+        for bbLog in targets {
             modelContext.delete(bbLog)
         }
         try? modelContext.save()

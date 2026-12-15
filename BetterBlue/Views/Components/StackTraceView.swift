@@ -65,5 +65,10 @@ struct StackTraceView: View {
                     .textSelection(.enabled)
             }
         }
+        .sheet(isPresented: $showingShareSheet) {
+            ShareSheet(activityItems: [
+                showingRawStackTrace ? (log.stackTrace ?? "No stack trace available") : demangled
+            ])
+        }
     }
 }

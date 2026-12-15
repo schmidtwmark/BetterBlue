@@ -12,6 +12,42 @@ struct SeatHeatControl: View {
     @Binding var cooling: Bool
     let position: String
 
+    private enum Mode: Hashable {
+        case off
+        case heat
+        case cool
+    }
+
+    private var modeBinding: Binding<Mode> {
+        Binding(
+            get: {
+                guard level > 0 else { return .off }
+                return cooling ? .cool : .heat
+            },
+            set: { newMode in
+                switch newMode {
+                case .off:
+                    level = 0
+                case .heat:
+                    cooling = false
+                    if level == 0 { level = 1 }
+                case .cool:
+                    cooling = true
+                    if level == 0 { level = 1 }
+                }
+            }
+        )
+    }
+
+    private var levelLabel: String {
+        switch level {
+        case 1: "Low"
+        case 2: "Med"
+        case 3: "High"
+        default: "Off"
+        }
+    }
+
     private var activeColor: Color {
         cooling ? .blue : .orange
     }
@@ -52,6 +88,10 @@ struct SeatHeatControl: View {
                                     .frame(width: 5, height: 12)
                                     .cornerRadius(1.5)
                             }
+                            Text(levelLabel)
+                                .font(.caption2)
+                                .fontWeight(.medium)
+                                .foregroundColor(level > 0 ? activeColor : .secondary)
                         }
                     }
 
@@ -65,16 +105,18 @@ struct SeatHeatControl: View {
             .animation(.easeInOut(duration: 0.2), value: level)
             .animation(.easeInOut(duration: 0.2), value: cooling)
 
-            // Segmented picker for mode selection
-            Picker("Mode", selection: $cooling) {
-                Text("Heat").tag(false)
-                Text("Cool").tag(true)
+            // Explicit Off / Heat / Cool mode selector so an off seat
+            // (`level == 0`) never appears to have Heat selected (BetterBlue#135).
+            Picker("Mode", selection: modeBinding) {
+                Text("Off").tag(Mode.off)
+                Text("Heat").tag(Mode.heat)
+                Text("Cool").tag(Mode.cool)
             }
             .pickerStyle(.segmented)
-            .tint(cooling ? .blue : .orange)
+            .tint(level > 0 ? activeColor : .secondary)
 
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.vertical, 12)
         .background(
             level > 0 ? activeColor.opacity(0.1) : Color.clear

@@ -8,6 +8,7 @@
 import BetterBlueKit
 import SwiftData
 import SwiftUI
+import WidgetKit
 
 struct VehicleInfoView: View {
     let bbVehicle: BBVehicle
@@ -40,9 +41,12 @@ struct VehicleInfoView: View {
                 TextField("Vehicle Name", text: $customName)
                     .autocapitalization(.words)
                     .onChange(of: customName) { _, newValue in
-                        bbVehicle.customName = newValue.isEmpty ? nil : newValue
+                        let normalized: String? = newValue.isEmpty ? nil : newValue
+                        guard bbVehicle.customName != normalized else { return }
+                        bbVehicle.customName = normalized
                         do {
                             try modelContext.save()
+                            WidgetCenter.shared.reloadAllTimelines()
                         } catch {
                             BBLogger.error(.app, "Failed to save custom name: \(error)")
                         }

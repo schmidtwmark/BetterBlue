@@ -26,12 +26,13 @@ extension LiveActivityType: AppEnum {
         [
             .climate: DisplayRepresentation(title: "Climate"),
             .charging: DisplayRepresentation(title: "Charging"),
+            .debug: DisplayRepresentation(title: "Debug"),
             .none: DisplayRepresentation(title: "None")
         ]
     }
 
     public static var allCases: [LiveActivityType] {
-        [.climate, .charging, .none]
+        [.climate, .charging, .debug, .none]
     }
 }
 
@@ -62,21 +63,16 @@ struct StopLiveActivityIntent: LiveActivityIntent {
         #if canImport(ActivityKit)
         BBLogger.info(.intent, "StopLiveActivityIntent: Starting for VIN: \(vin), type: \(activityType)")
 
-        // Find the existing activity
-        let activities = Activity<VehicleActivityAttributes>.activities
-        guard let existingActivity = activities.first(where: { $0.attributes.vin == vin }) else {
+        // Find the existing activity (handles push-started cards whose VIN is in content state)
+        guard let existingActivity = LiveActivityManager.activity(forVIN: vin) else {
             BBLogger.error(.intent, "StopLiveActivityIntent: No activity found for VIN: \(vin)")
             return .result()
         }
 
         // Fetch the vehicle and account
-        let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+        let modelContainer = try sharedBackgroundModelContainer()
         let context = ModelContext(modelContainer)
-        let vehicles = try context.fetch(FetchDescriptor<BBVehicle>())
-
-        guard let bbVehicle = vehicles.first(where: { $0.vin == vin }),
-              let account = bbVehicle.account
-        else {
+        guard let (bbVehicle, account) = try? resolveVehicle(vin: vin, in: context) else {
             BBLogger.error(.intent, "StopLiveActivityIntent: Vehicle or account not found for VIN: \(vin)")
             return .result()
         }
@@ -98,9 +94,10 @@ struct StopLiveActivityIntent: LiveActivityIntent {
                 BBLogger.warning(.intent, "StopLiveActivityIntent: Activity type is .none, nothing to stop")
             }
 
-            // End the Live Activity
+            // End the Live Activity and unregister from wakeup backend if none remain
             nonisolated(unsafe) let activity = existingActivity
             await activity.end(nil, dismissalPolicy: .immediate)
+            await LiveActivityManager.shared.unregisterFromBackendIfNoActiveActivities()
             BBLogger.info(.intent, "StopLiveActivityIntent: Activity ended successfully")
 
             // Send notification
@@ -134,16 +131,10 @@ struct RefreshVehicleStatusIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<VehicleEntity> & ProvidesDialog {
-        let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+        let modelContainer = try sharedBackgroundModelContainer()
         let context = ModelContext(modelContainer)
 
-        let vehicles = try context.fetch(FetchDescriptor<BBVehicle>())
-
-        guard let bbVehicle = vehicles.first(where: { $0.vin == vehicle.vin }),
-              let account = bbVehicle.account
-        else {
-            throw IntentError.vehicleNotFound
-        }
+        let (bbVehicle, account) = try resolveVehicle(vin: vehicle.vin, in: context)
 
         // Explicit user-invoked refresh intent → force real-time poll
         // AND a vehicle list refresh so a Siri / Control Center refresh
@@ -155,6 +146,7 @@ struct RefreshVehicleStatusIntent: AppIntent {
             cached: false,
             forceVehicleListRefresh: true
         )
+        try context.save()
 
         let unit = AppSettings.liveDistanceUnit()
         let allPresets = try await ClimatePresetEntity.defaultQuery.suggestedEntities()
@@ -184,14 +176,17 @@ struct GetVehicleStatusIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<VehicleEntity> & ProvidesDialog {
-        let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+        let modelContainer = try sharedBackgroundModelContainer()
         let context = ModelContext(modelContainer)
 
-        let vehicles = try context.fetch(FetchDescriptor<BBVehicle>())
+        let (bbVehicle, _) = try resolveVehicle(vin: vehicle.vin, in: context)
 
-        guard let bbVehicle = vehicles.first(where: { $0.vin == vehicle.vin }) else {
-            throw IntentError.vehicleNotFound
-        }
+        // Build the freshly-populated entity first so both the returned
+        // value and the Siri dialog reflect the latest stored status rather
+        // than the potentially stale input `vehicle` parameter.
+        let unit = AppSettings.liveDistanceUnit()
+        let allPresets = try await ClimatePresetEntity.defaultQuery.suggestedEntities()
+        let statusEntity = VehicleEntity(from: bbVehicle, with: unit, allPresets: allPresets)
 
         var statusComponents: [String] = []
 
@@ -202,7 +197,7 @@ struct GetVehicleStatusIntent: AppIntent {
         }
 
         // Range and battery/fuel information
-        statusComponents.append("Range: \(vehicle.rangeText)")
+        statusComponents.append("Range: \(statusEntity.rangeText)")
 
         // EV specific status
         if bbVehicle.fuelType.hasElectricCapability, let evStatus = bbVehicle.evStatus {
@@ -248,13 +243,6 @@ struct GetVehicleStatusIntent: AppIntent {
         }
 
         let statusText = statusComponents.joined(separator: "\n")
-        // Build the freshly-populated entity so Shortcuts can read
-        // booleans (isPluggedIn, isCharging, isLocked, isClimateOn)
-        // instead of having to parse the status string. The dialog
-        // still describes the result for Siri voice replies.
-        let unit = AppSettings.liveDistanceUnit()
-        let allPresets = try await ClimatePresetEntity.defaultQuery.suggestedEntities()
-        let statusEntity = VehicleEntity(from: bbVehicle, with: unit, allPresets: allPresets)
         return .result(
             value: statusEntity,
             dialog: IntentDialog(stringLiteral: statusText)
@@ -275,12 +263,9 @@ struct GetVehicleStatusIntent: AppIntent {
 // SwiftData-cached value. Chain `Refresh Vehicle Status` before
 // them if you need a guaranteed-fresh reading.
 
+@MainActor
 private func fetchBBVehicle(forVin vin: String, context: ModelContext) throws -> BBVehicle {
-    let vehicles = try context.fetch(FetchDescriptor<BBVehicle>())
-    guard let bbVehicle = vehicles.first(where: { $0.vin == vin }) else {
-        throw IntentError.vehicleNotFound
-    }
-    return bbVehicle
+    try resolveVehicle(vin: vin, in: context).0
 }
 
 struct IsVehiclePluggedInIntent: AppIntent {
@@ -293,7 +278,7 @@ struct IsVehiclePluggedInIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.evStatus?.pluggedIn ?? false)
     }
@@ -309,7 +294,7 @@ struct IsVehicleChargingIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.evStatus?.charging ?? false)
     }
@@ -325,7 +310,7 @@ struct IsVehicleLockedIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.lockStatus == .locked)
     }
@@ -341,7 +326,7 @@ struct IsClimateOnIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.climateStatus?.airControlOn ?? false)
     }
@@ -357,7 +342,7 @@ struct GetBatteryPercentageIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         // EV battery first; fall back to gas tank percentage for ICE.
         if bbVehicle.fuelType.hasElectricCapability, let ev = bbVehicle.evStatus {
@@ -380,9 +365,17 @@ struct GetVehicleRangeIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        // Just re-uses the rangeText we already formatted on the
-        // entity at fetch time — no need to round-trip through the
-        // container.
+        let context = ModelContext(try sharedBackgroundModelContainer())
+        let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
+        let unit = AppSettings.liveDistanceUnit()
+        if bbVehicle.fuelType.hasElectricCapability,
+           let ev = bbVehicle.evStatus, ev.evRange.range.length > 0 {
+            return .result(value: ev.evRange.range.units.format(ev.evRange.range.length, to: unit))
+        }
+        if bbVehicle.fuelType != .electric,
+           let gas = bbVehicle.gasRange, gas.range.length > 0 {
+            return .result(value: gas.range.units.format(gas.range.length, to: unit))
+        }
         return .result(value: vehicle.rangeText)
     }
 }
@@ -397,7 +390,7 @@ struct GetChargeTimeRemainingIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         guard let ev = bbVehicle.evStatus, ev.charging else { return .result(value: 0) }
         let minutes = Int(ev.chargeTime.components.seconds / 60)
@@ -428,7 +421,7 @@ private func performVehicleActionWithVin(
     _ vin: String,
     action: @escaping @MainActor (BBVehicle, BBAccount, ModelContext) async throws -> Void,
 ) async throws {
-    let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+    let modelContainer = try sharedBackgroundModelContainer()
     let context = ModelContext(modelContainer)
 
     let (vehicle, account) = try resolveVehicle(vin: vin, in: context)
@@ -449,7 +442,7 @@ private func performVehicleActionWithPreset(
     fallbackVin vin: String,
     action: @escaping @MainActor (BBVehicle, ClimatePreset?, BBAccount, ModelContext) async throws -> Void,
 ) async throws {
-    let modelContainer = try createSharedModelContainer(enableCloudKit: false)
+    let modelContainer = try sharedBackgroundModelContainer()
     let context = ModelContext(modelContainer)
 
     let descriptor = FetchDescriptor<ClimatePreset>(predicate: #Predicate { $0.id == presetId })
@@ -470,12 +463,8 @@ public func refreshWidgets() {
 
 private func sendNotification(title: String, body: String) async {
     #if canImport(UserNotifications) && !os(watchOS)
-        // Check if notifications are enabled in settings
-        let notificationsEnabled = await MainActor.run {
-            AppSettings.shared.notificationsEnabled
-        }
-
-        guard notificationsEnabled else {
+        // Live App Group read so warm widget/intent extension processes pick up toggles
+        guard AppSettings.liveNotificationsEnabled() else {
             BBLogger.info(.push, "Notifications: Notifications disabled in settings")
             return
         }
@@ -1164,7 +1153,7 @@ struct GetDirectionsToVehicleIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & OpensIntent {
-        let context = ModelContext(try createSharedModelContainer(enableCloudKit: false))
+        let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
 
         guard let location = bbVehicle.location, location.hasCoordinates,

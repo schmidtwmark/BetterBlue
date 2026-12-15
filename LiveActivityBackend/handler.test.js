@@ -1,0 +1,183 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const handler = require('./handler');
+
+const VALID_TOKEN = 'a'.repeat(64);
+const VALID_TOKEN_2 = 'b'.repeat(64);
+
+function makeFakeDynamo(initialItems = []) {
+    const store = new Map(initialItems.map((i) => [i.pushToken, { ...i }]));
+    const calls = { put: [], update: [], delete: [], scan: [], get: [] };
+    const client = {
+        put(params) {
+            calls.put.push(params);
+            return {
+                promise: async () => {
+                    store.set(params.Item.pushToken, { ...params.Item });
+                    return {};
+                }
+            };
+        },
+        get(params) {
+            calls.get.push(params);
+            return {
+                promise: async () => ({ Item: store.get(params.Key.pushToken) })
+            };
+        },
+        update(params) {
+            calls.update.push(params);
+            return {
+                promise: async () => {
+                    const key = params.Key.pushToken;
+                    const existing = store.get(key);
+                    if (params.ConditionExpression && !existing) {
+                        const err = new Error('ConditionalCheckFailedException');
+                        err.code = 'ConditionalCheckFailedException';
+                        throw err;
+                    }
+                    const next = { ...(existing || {}), pushToken: key };
+                    if (params.ExpressionAttributeValues) {
+                        if (':now' in params.ExpressionAttributeValues && params.UpdateExpression.includes('lastPushTime')) {
+                            next.lastPushTime = params.ExpressionAttributeValues[':now'];
+                            next.wakeupCount = params.ExpressionAttributeValues[':count'];
+                        }
+                        if (':night' in params.ExpressionAttributeValues && params.UpdateExpression.includes('ackedNight')) {
+                            next.ackedNight = params.ExpressionAttributeValues[':night'];
+                            next.lastOutcome = params.ExpressionAttributeValues[':outcome'];
+                        }
+                        if (':kind' in params.ExpressionAttributeValues) {
+                            next.kind = params.ExpressionAttributeValues[':kind'];
+                            next.status = params.ExpressionAttributeValues[':status'];
+                            next.deviceToken = params.ExpressionAttributeValues[':deviceToken'];
+                            next.time = params.ExpressionAttributeValues[':time'];
+                            next.timeZone = params.ExpressionAttributeValues[':timeZone'];
+                        }
+                    }
+                    store.set(key, next);
+                    return {};
+                }
+            };
+        },
+        delete(params) {
+            calls.delete.push(params);
+            return {
+                promise: async () => {
+                    store.delete(params.Key.pushToken);
+                    return {};
+                }
+            };
+        },
+        scan(params) {
+            calls.scan.push(params);
+            return {
+                promise: async () => {
+                    const all = Array.from(store.values());
+                    // Simulate 2-page pagination when > 1 item
+                    if (!params.ExclusiveStartKey && all.length > 1) {
+                        return { Items: [all[0]], LastEvaluatedKey: { pushToken: all[0].pushToken } };
+                    }
+                    if (params.ExclusiveStartKey) {
+                        return { Items: all.slice(1) };
+                    }
+                    return { Items: all };
+                }
+            };
+        }
+    };
+    return { store, calls, client };
+}
+
+test('rejects invalid / non-string / nightly#-prefixed pushTokens across all endpoints', async () => {
+    const fake = makeFakeDynamo();
+    handler._test.setClients({ dynamodbClient: fake.client });
+
+    for (const badToken of [12345, null, '', 'nightly#' + VALID_TOKEN, 'not-hex!']) {
+        const resWakeup = await handler.registerWakeUp({ body: JSON.stringify({ pushToken: badToken }) });
+        assert.equal(resWakeup.statusCode, 400);
+
+        const resUnreg = await handler.unregisterWakeUp({ body: JSON.stringify({ pushToken: badToken }) });
+        assert.equal(resUnreg.statusCode, 400);
+
+        const resNightly = await handler.registerNightly({
+            body: JSON.stringify({ pushToken: badToken, time: '23:00', timeZone: 'America/Chicago' })
+        });
+        assert.equal(resNightly.statusCode, 400);
+
+        const resAck = await handler.ackNightly({ body: JSON.stringify({ pushToken: badToken, outcome: 'charging' }) });
+        assert.equal(resAck.statusCode, 400);
+    }
+    assert.equal(fake.store.size, 0);
+});
+
+test('returns 400 on malformed JSON or non-object body', async () => {
+    const res1 = await handler.registerWakeUp({ body: '{bad json' });
+    assert.equal(res1.statusCode, 400);
+
+    const res2 = await handler.startLiveActivity({ body: 'null' });
+    assert.equal(res2.statusCode, 400);
+
+    const res3 = await handler.startLiveActivity({
+        body: JSON.stringify({ pushToStartToken: VALID_TOKEN, attributes: null, contentState: [] })
+    });
+    assert.equal(res3.statusCode, 400);
+});
+
+test('sendWakeUps paginates scan, handles numeric 410 & DeviceTokenNotForTopic, and uses ConditionExpression', async () => {
+    const now = Date.now();
+    const fake = makeFakeDynamo([
+        { pushToken: VALID_TOKEN, status: 'active', activityType: 'charging', startTime: now - 600_000, lastPushTime: 0, wakeupCount: 0 },
+        { pushToken: VALID_TOKEN_2, status: 'active', activityType: 'charging', startTime: now - 600_000, lastPushTime: 0, wakeupCount: 0 }
+    ]);
+
+    const fakeApn = {
+        async send(_notification, token) {
+            if (token === VALID_TOKEN) {
+                // Simulate concurrent unregister before update runs
+                fake.store.delete(VALID_TOKEN);
+                return { sent: [{ device: token }], failed: [] };
+            }
+            // Numeric 410 (matching @parse/node-apn) should delete the invalid token
+            return { sent: [], failed: [{ device: token, status: 410, response: { reason: 'DeviceTokenNotForTopic' } }] };
+        },
+        shutdown() {}
+    };
+
+    handler._test.setClients({ dynamodbClient: fake.client, apnProviderInstance: fakeApn });
+    const res = await handler.sendWakeUps();
+    assert.equal(res.statusCode, 200);
+    // Paginated scan ran twice
+    assert.equal(fake.calls.scan.length, 2);
+    // Unregistered row was NOT resurrected as a zombie straggler
+    assert.equal(fake.store.has(VALID_TOKEN), false);
+    // Invalid token (numeric 410) was deleted
+    assert.equal(fake.store.has(VALID_TOKEN_2), false);
+});
+
+test('registerNightly preserves ackedNight on re-sync', async () => {
+    const fake = makeFakeDynamo([
+        {
+            pushToken: 'nightly#' + VALID_TOKEN,
+            kind: 'nightly',
+            status: 'nightly',
+            deviceToken: VALID_TOKEN,
+            time: '23:00',
+            timeZone: 'America/Chicago',
+            ackedNight: '2026-12-13'
+        }
+    ]);
+    handler._test.setClients({ dynamodbClient: fake.client });
+    const res = await handler.registerNightly({
+        body: JSON.stringify({ pushToken: VALID_TOKEN, time: '23:05', timeZone: 'America/Chicago' })
+    });
+    assert.equal(res.statusCode, 200);
+    const updated = fake.store.get('nightly#' + VALID_TOKEN);
+    assert.equal(updated.time, '23:05');
+    assert.equal(updated.ackedNight, '2026-12-13');
+});
+
+test('nightlyAttemptDue handles valid timing and rejects corrupted rows', () => {
+    const now = Date.parse('2026-12-13T05:00:00Z'); // 23:00 America/Chicago (CST, UTC-6)
+    const due = handler._test.nightlyAttemptDue({ time: '23:00', timeZone: 'America/Chicago' }, now);
+    assert.deepEqual(due, { night: '2026-12-12', attempt: 0 });
+    assert.equal(handler._test.nightlyAttemptDue({ time: 'invalid', timeZone: 'America/Chicago' }, now), null);
+});

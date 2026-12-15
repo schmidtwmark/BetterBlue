@@ -68,6 +68,7 @@ final class OSLogSink: BBLogSink, @unchecked Sendable {
     func log(level: BBLogLevel, category: BBLogCategory, message: String) {
         let logger = logger(for: category)
 
+        #if DEBUG
         switch level {
         case .debug:
             logger.debug("\(message, privacy: .public)")
@@ -78,6 +79,18 @@ final class OSLogSink: BBLogSink, @unchecked Sendable {
         case .error:
             logger.error("\(message, privacy: .public)")
         }
+        #else
+        switch level {
+        case .debug:
+            logger.debug("\(message, privacy: .private)")
+        case .info:
+            logger.info("\(message, privacy: .private)")
+        case .warning:
+            logger.warning("\(message, privacy: .private)")
+        case .error:
+            logger.error("\(message, privacy: .private)")
+        }
+        #endif
     }
 
     private func logger(for category: BBLogCategory) -> Logger {

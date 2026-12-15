@@ -8,6 +8,7 @@
 import BetterBlueKit
 import SwiftData
 import SwiftUI
+import WidgetKit
 
 /// Sheet wrapper for modal presentation (from the vehicle sheet: the
 /// charging row's menu and the action list)
@@ -16,7 +17,7 @@ struct ChargeLimitSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             ChargeLimitSettingsContent(vehicle: vehicle, onSave: { dismiss() })
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
@@ -42,20 +43,27 @@ struct ChargeLimitSettingsContent: View {
     @State private var statusMessage: String?
     @State private var saveError: ActionError?
     @State private var successMessage: String?
+    @State private var saveTask: Task<Void, Never>?
+
+    private static func clampedLimit(_ raw: Double?) -> Double {
+        guard let raw, raw >= 50 else { return 80 }
+        let snapped = (raw / 10.0).rounded() * 10.0
+        return min(max(snapped, 50), 100)
+    }
 
     init(vehicle: BBVehicle, onSave: (() -> Void)? = nil) {
         self.vehicle = vehicle
         self.onSave = onSave
-        // Initialize with current values or defaults
-        let currentAC = vehicle.evStatus?.targetSocAC ?? 80
-        let currentDC = vehicle.evStatus?.targetSocDC ?? 80
-        _acLevel = State(initialValue: currentAC)
-        _dcLevel = State(initialValue: currentDC)
+        _acLevel = State(initialValue: Self.clampedLimit(vehicle.evStatus?.targetSocAC))
+        _dcLevel = State(initialValue: Self.clampedLimit(vehicle.evStatus?.targetSocDC))
     }
 
     var body: some View {
         PersistentModelGuard(model: vehicle) {
             activeBody
+                .onDisappear {
+                    saveTask?.cancel()
+                }
         }
     }
 
@@ -175,7 +183,8 @@ struct ChargeLimitSettingsContent: View {
         saveError = nil
         statusMessage = "Sending command..."
 
-        Task {
+        saveTask?.cancel()
+        saveTask = Task {
             do {
                 try await account.setTargetSOC(
                     vehicle,
@@ -205,16 +214,27 @@ struct ChargeLimitSettingsContent: View {
                     retryDelaySeconds: 5
                 )
 
+                guard !Task.isCancelled else { return }
+                try? modelContext.save()
+                WidgetCenter.shared.reloadAllTimelines()
                 isSaving = false
                 statusMessage = nil
                 successMessage = "Charge limits saved"
+                onSave?()
             } catch {
+                guard !(error is CancellationError) else {
+                    isSaving = false
+                    statusMessage = nil
+                    return
+                }
                 isSaving = false
                 statusMessage = nil
                 // Don't show error if it's just a timeout waiting for status - the command likely succeeded
-                if error.localizedDescription.contains("condition not met") {
-                    // Command was sent, just couldn't verify - show success anyway
+                if (error as? APIError)?.errorType == .statusVerificationTimeout {
+                    try? modelContext.save()
+                    WidgetCenter.shared.reloadAllTimelines()
                     successMessage = "Charge limits saved"
+                    onSave?()
                 } else {
                     saveError = ActionError(
                         action: "Set charge limits",

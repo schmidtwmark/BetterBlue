@@ -231,7 +231,19 @@ struct PersistentVehicleSheet: View {
         // shared `VehicleSheetPresentation` — so they survive the
         // `scenePhase != .active` view-tree swap. We trigger them
         // by calling `sheetPresentation.show(.someCase(...))`.
-        .task(id: bbVehicle.vin) { await refreshStatus() }
+        .task(id: bbVehicle.vin) {
+            // Only the currently selected card refreshes automatically on appear
+            // so multi-vehicle accounts don't fire concurrent requests at launch.
+            let isSelected = bbVehicles.indices.contains(selectedIndex)
+                && bbVehicles[selectedIndex].id == bbVehicle.id
+            guard isSelected else { return }
+            await refreshStatus()
+        }
+        .onDisappear {
+            springDriver.stop()
+            giveDriver.stop()
+            offsetTracker.settleCheck?.cancel()
+        }
     }
 
     /// Main glass card body. Single, linear pipeline so the glass +
@@ -1130,7 +1142,7 @@ struct PersistentVehicleSheet: View {
             ? Image(systemName: "bolt.fill")
             : ev.isWaitingForScheduledCharge
                 ? Image(systemName: "clock.fill")
-                : bbVehicle.plugIcon(for: ev.plugType)
+                : bbVehicle.plugIcon(for: ev)
         SectionRow(
             icon: leadingIcon,
             iconColor: isPluggedIn ? chargingColor : .secondary,
@@ -1513,9 +1525,8 @@ struct PersistentVehicleSheet: View {
         // Preset shortcuts (only the non-selected ones — selected is the
         // default behavior of the main tap).
         ForEach(filteredClimatePresets.filter { !$0.isSelected }, id: \.id) { preset in
-            let options = preset.climateOptions
             Button {
-                Task { await toggleClimate(start: true, options: options) }
+                Task { await toggleClimate(start: true, preset: preset) }
             } label: {
                 Label("Start \(preset.name)", systemImage: preset.iconName)
             }
@@ -1619,6 +1630,8 @@ struct PersistentVehicleSheet: View {
                     Task { @MainActor in lockStatusText = msg }
                 }
             )
+            try? context.save()
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             handleError(error, action: targetLocked ? "Lock \(bbVehicle.displayName)" : "Unlock \(bbVehicle.displayName)")
         }
@@ -1658,6 +1671,8 @@ struct PersistentVehicleSheet: View {
                 maxAttempts: 5,
                 retryDelaySeconds: 15
             )
+            try? context.save()
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             handleError(error, action: start ? "Start Charging \(bbVehicle.displayName)" : "Stop Charging \(bbVehicle.displayName)")
         }
@@ -1666,7 +1681,11 @@ struct PersistentVehicleSheet: View {
     // MARK: - Climate start / stop action
 
     @MainActor
-    private func toggleClimate(start: Bool, options: ClimateOptions? = nil) async {
+    private func toggleClimate(
+        start: Bool,
+        options: ClimateOptions? = nil,
+        preset explicitPreset: ClimatePreset? = nil
+    ) async {
         guard let account = bbVehicle.account else { return }
         isClimateBusy = true
         climateStatusText = start ? "Starting Climate" : "Stopping Climate"
@@ -1675,7 +1694,7 @@ struct PersistentVehicleSheet: View {
             climateStatusText = nil
         }
         let context = modelContext
-        let preset = selectedClimatePreset
+        let preset = explicitPreset ?? selectedClimatePreset
         do {
             if start {
                 let climateOptions = options ?? preset?.climateOptions
@@ -1700,6 +1719,8 @@ struct PersistentVehicleSheet: View {
                     Task { @MainActor in climateStatusText = msg }
                 }
             )
+            try? context.save()
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             handleError(error, action: start ? "Start Climate \(bbVehicle.displayName)" : "Stop Climate \(bbVehicle.displayName)")
         }
@@ -4116,11 +4137,17 @@ struct VehicleSheetPager: View {
     }
 
     /// Instant (non-animated) scroll to the selected page.
+    private func selectedVehicleID(for index: Int) -> UUID? {
+        guard bbVehicles.indices.contains(index) else { return nil }
+        return bbVehicles[index].id
+    }
+
     private func resnap(_ proxy: ScrollViewProxy) {
+        guard let targetID = selectedVehicleID(for: selectedVehicleIndex) else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            proxy.scrollTo(selectedVehicleIndex, anchor: .leading)
+            proxy.scrollTo(targetID, anchor: .leading)
         }
     }
 
@@ -4192,7 +4219,7 @@ struct VehicleSheetPager: View {
                           restsCollapsed(vin, geo: geo) else { return }
                     controlsHeights[vin] = rounded
                 }
-                .id(index)
+                .id(vehicle.id)
             }
         }
     }
@@ -4280,8 +4307,9 @@ struct VehicleSheetPager: View {
                 }
             }
             .onChange(of: selectedVehicleIndex) { _, new in
+                guard let targetID = selectedVehicleID(for: new) else { return }
                 withAnimation {
-                    proxy.scrollTo(new, anchor: .leading)
+                    proxy.scrollTo(targetID, anchor: .leading)
                 }
             }
             // The scroll offset is stored in points, so when the
@@ -4306,7 +4334,9 @@ struct VehicleSheetPager: View {
             }
             .onAppear {
                 BBLogger.info(.app, "[SVI] pager .onAppear (idx=\(selectedVehicleIndex), count=\(bbVehicles.count))")
-                proxy.scrollTo(selectedVehicleIndex, anchor: .leading)
+                if let targetID = selectedVehicleID(for: selectedVehicleIndex) {
+                    proxy.scrollTo(targetID, anchor: .leading)
+                }
             }
         }
     }

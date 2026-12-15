@@ -355,12 +355,13 @@ extension BBVehicle {
         case (.none, .some): inferredType = .gas
         case (.none, .none): inferredType = nil
         }
-        if let inferredType, isFuelTypeUpgrade(from: fuelType, to: inferredType) {
+        let currentInferred = FuelType(rawValue: fuelTypeRaw) ?? .gas
+        if let inferredType, isFuelTypeUpgrade(from: currentInferred, to: inferredType) {
             BBLogger.info(
                 .api,
-                "BBVehicle: self-heal fuelType \(fuelType.rawValue) → \(inferredType.rawValue) for VIN \(vin) based on status payload shape"
+                "BBVehicle: self-heal fuelType \(currentInferred.rawValue) → \(inferredType.rawValue) for VIN \(vin) based on status payload shape"
             )
-            fuelType = inferredType
+            fuelTypeRaw = inferredType.rawValue
         }
 
         // Update gas range and EV status, keeping existing values if new ones aren't provided.
@@ -382,7 +383,7 @@ extension BBVehicle {
         location = status.location
         lockStatus = status.lockStatus
         climateStatus = status.climateStatus
-        if let odometer = status.odometer {
+        if let odometer = status.odometer, odometer.length > 0 {
             self.odometer = odometer
         }
 
@@ -397,29 +398,40 @@ extension BBVehicle {
 
     // MARK: - Status Change Waiting
 
-    // Simple actor to manage wake-up continuations
+    // Actor to manage per-waiter wake-up continuations safely across cancellation
     private actor StatusWaitingManager {
-        private var wakeUpContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+        private var waiters: [UUID: [UUID: CheckedContinuation<Bool, Never>]] = [:]
 
-        func setWakeUpContinuation(
-            for vehicleId: UUID,
-            continuation: CheckedContinuation<Void, Never>,
-        ) {
-            wakeUpContinuations[vehicleId] = continuation
+        func register(vehicleId: UUID, token: UUID, continuation: CheckedContinuation<Bool, Never>) {
+            waiters[vehicleId, default: [:]][token] = continuation
         }
 
         func wakeUp(vehicleId: UUID) -> Bool {
-            if let continuation = wakeUpContinuations.removeValue(forKey: vehicleId) {
-                continuation.resume()
-                return true
+            guard let vehicleWaiters = waiters.removeValue(forKey: vehicleId), !vehicleWaiters.isEmpty else {
+                return false
             }
-            return false
+            for continuation in vehicleWaiters.values {
+                continuation.resume(returning: true)
+            }
+            return true
+        }
+
+        func cancel(vehicleId: UUID, token: UUID) {
+            if var vehicleWaiters = waiters[vehicleId],
+               let continuation = vehicleWaiters.removeValue(forKey: token) {
+                if vehicleWaiters.isEmpty {
+                    waiters.removeValue(forKey: vehicleId)
+                } else {
+                    waiters[vehicleId] = vehicleWaiters
+                }
+                continuation.resume(returning: false)
+            }
         }
 
         func clearWakeUp(for vehicleId: UUID) {
-            if let continuation = wakeUpContinuations.removeValue(forKey: vehicleId) {
-                // Resume the continuation to prevent leak
-                continuation.resume()
+            guard let vehicleWaiters = waiters.removeValue(forKey: vehicleId) else { return }
+            for continuation in vehicleWaiters.values {
+                continuation.resume(returning: false)
             }
         }
     }
@@ -510,43 +522,59 @@ extension BBVehicle {
 
     @MainActor
     private func interruptibleSleep(seconds: Int) async throws {
+        guard seconds > 0 else {
+            try Task.checkCancellation()
+            return
+        }
         let vehicleId = id
+        let waiterToken = UUID()
 
-        // Ensure any existing continuation is cleared before setting up a new one
-        await Self.statusWaitingManager.clearWakeUp(for: vehicleId)
+        let wasWakeUp = try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+                    return false // Timer completed normally
+                }
 
-        try await withThrowingTaskGroup(of: Bool.self) { group in
-            // Add timer task
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-                return false // Timer completed normally
-            }
-
-            // Add wake-up task
-            group.addTask {
-                await withCheckedContinuation { continuation in
-                    Task {
-                        await Self.statusWaitingManager.setWakeUpContinuation(
-                            for: vehicleId,
-                            continuation: continuation,
-                        )
+                group.addTask {
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { continuation in
+                            Task {
+                                if Task.isCancelled {
+                                    continuation.resume(returning: false)
+                                } else {
+                                    await Self.statusWaitingManager.register(
+                                        vehicleId: vehicleId,
+                                        token: waiterToken,
+                                        continuation: continuation
+                                    )
+                                }
+                            }
+                        }
+                    } onCancel: {
+                        Task {
+                            await Self.statusWaitingManager.cancel(vehicleId: vehicleId, token: waiterToken)
+                        }
                     }
                 }
-                return true // Wake-up was triggered
+
+                defer {
+                    group.cancelAll()
+                    Task {
+                        await Self.statusWaitingManager.cancel(vehicleId: vehicleId, token: waiterToken)
+                    }
+                }
+
+                return try await group.next() ?? false
             }
-
-            // Wait for the first task to complete
-            let wasWakeUp = try await group.next() ?? false
-
-            // Cancel remaining tasks and ensure continuation cleanup
-            group.cancelAll()
-            await Self.statusWaitingManager.clearWakeUp(for: vehicleId)
-
-            if wasWakeUp {
-                print(
-                    "⏰ [BBVehicle] Sleep interrupted by wake-up for vehicle \(self.displayName)",
-                )
+        } onCancel: {
+            Task {
+                await Self.statusWaitingManager.cancel(vehicleId: vehicleId, token: waiterToken)
             }
+        }
+
+        if wasWakeUp {
+            print("⏰ [BBVehicle] Sleep interrupted by wake-up for vehicle \(self.displayName)")
         }
     }
 
@@ -620,19 +648,19 @@ extension BBVehicle {
         CustomColor.color(forName: stopColorName, default: "red")
     }
 
-    /// Returns the appropriate plug icon based on current charging state and user's port type preference
-    func plugIcon(for plugType: VehicleStatus.PlugType?) -> Image {
-        guard let plugType else {
+    /// Shows the cable connection and uses the vehicle's port style when the plug type is known.
+    func plugIcon(for status: VehicleStatus.EVStatus?) -> Image {
+        guard let status, status.pluggedIn else {
             return Image("custom.powerplug.portrait.slash")
         }
 
-        switch plugType {
-        case .unplugged:
-            return Image("custom.powerplug.portrait.slash")
+        switch status.knownPlugType {
         case .acCharger:
             return Image(systemName: chargePortType.acPlugIcon)
         case .dcCharger:
             return Image(systemName: chargePortType.dcPlugIcon)
+        case .unplugged, .unknownPlug, nil:
+            return Image(systemName: "powerplug.fill")
         }
     }
 }
