@@ -88,7 +88,8 @@ final class LiveActivityManager {
 
         // If we have active Live Activities, register with backend now
         #if canImport(ActivityKit)
-        if let activity = Activity<VehicleActivityAttributes>.activities.first, !isRegisteredWithBackend {
+        if let activity = Activity<VehicleActivityAttributes>.activities.first(where: Self.isLive),
+           !isRegisteredWithBackend {
             let state = activity.content.state
             Task {
                 await registerWithBackend(activityType: state.activityType, startAt: Self.wakeupStart(for: state.status))
@@ -101,11 +102,23 @@ final class LiveActivityManager {
     // MARK: - Lookup
 
     #if canImport(ActivityKit)
+    /// True while a Live Activity can still receive updates (`.active` or
+    /// `.stale`). Excludes `.ended` and `.dismissed` cards, which ActivityKit
+    /// can keep in `Activity.activities` for up to 4 hours after ending.
+    nonisolated static func isLive(_ activity: Activity<VehicleActivityAttributes>) -> Bool {
+        switch activity.activityState {
+        case .active, .stale: return true
+        case .ended, .dismissed: return false
+        @unknown default: return false
+        }
+    }
+
     /// The card for a vehicle. Cards started by a push carry no VIN in
     /// their attributes (nothing identifying goes through the backend),
     /// so those match on the VIN in their content or the vehicle's id.
     nonisolated static func activity(forVIN vin: String, vehicleId: UUID? = nil) -> Activity<VehicleActivityAttributes>? {
         Activity<VehicleActivityAttributes>.activities.first { activity in
+            guard Self.isLive(activity) else { return false }
             if activity.attributes.vin == vin, !vin.isEmpty { return true }
             guard activity.attributes.vin.isEmpty else { return false }
             if !vin.isEmpty, activity.content.state.status.vin == vin { return true }
@@ -161,14 +174,17 @@ final class LiveActivityManager {
         // Snapshot just the identifiers — Sendable values — so iteration
         // happens outside any SwiftData scope. A push-started card that
         // hasn't been filled in yet has neither VIN; its vehicle id finds it.
-        let targets = Activity<VehicleActivityAttributes>.activities.map { activity in
-            (
-                vin: activity.attributes.vin.isEmpty ? activity.content.state.status.vin : activity.attributes.vin,
-                vehicleId: activity.attributes.vehicleId
-            )
-        }
+        let targets = Activity<VehicleActivityAttributes>.activities
+            .filter(Self.isLive)
+            .map { activity in
+                (
+                    vin: activity.attributes.vin.isEmpty ? activity.content.state.status.vin : activity.attributes.vin,
+                    vehicleId: activity.attributes.vehicleId
+                )
+            }
         guard !targets.isEmpty else {
-            AppLogger.liveActivity.info("No active Live Activities to update")
+            AppLogger.liveActivity.info("No active Live Activities to update; unregistering from backend")
+            await unregisterFromBackend()
             return
         }
 
@@ -343,7 +359,7 @@ final class LiveActivityManager {
         let endedId = activity.id
         await activity.end(nil, dismissalPolicy: .immediate)
         let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
-            $0.id != endedId && $0.activityState == .active
+            $0.id != endedId && Self.isLive($0)
         }
         if !hasOtherActive {
             await unregisterFromBackend()
@@ -828,7 +844,7 @@ final class LiveActivityManager {
 
     func unregisterFromBackendIfNoActiveActivities() async {
         #if canImport(ActivityKit)
-        let hasActive = Activity<VehicleActivityAttributes>.activities.contains { $0.activityState == .active }
+        let hasActive = Activity<VehicleActivityAttributes>.activities.contains(where: Self.isLive)
         if !hasActive {
             await unregisterFromBackend()
         }
@@ -863,7 +879,7 @@ final class LiveActivityManager {
             await activity.end(nil, dismissalPolicy: .immediate)
 
             let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
-                $0.id != endedId && $0.activityState == .active
+                $0.id != endedId && Self.isLive($0)
             }
             if !hasOtherActive {
                 await unregisterFromBackend()
