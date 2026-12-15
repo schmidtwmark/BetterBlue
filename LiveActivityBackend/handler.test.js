@@ -181,3 +181,46 @@ test('nightlyAttemptDue handles valid timing and rejects corrupted rows', () => 
     assert.deepEqual(due, { night: '2026-12-12', attempt: 0 });
     assert.equal(handler._test.nightlyAttemptDue({ time: 'invalid', timeZone: 'America/Chicago' }, now), null);
 });
+
+test('registerWakeUp defers immediate first wakeup by one interval unless startAt is provided', async () => {
+    const fake = makeFakeDynamo();
+    const sentTokens = [];
+    const fakeApn = {
+        async send(_notification, token) {
+            sentTokens.push(token);
+            return { sent: [{ device: token }], failed: [] };
+        },
+        shutdown() {}
+    };
+    handler._test.setClients({ dynamodbClient: fake.client, apnProviderInstance: fakeApn });
+
+    // Without startAt: lastPushTime is seeded to now so an immediate cron tick skips it
+    const resImmediate = await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: VALID_TOKEN, activityType: 'charging' })
+    });
+    assert.equal(resImmediate.statusCode, 200);
+    const immediateRow = fake.store.get(VALID_TOKEN);
+    assert.equal(immediateRow.startAt, 0);
+    assert.equal(immediateRow.lastPushTime, immediateRow.startTime);
+
+    // With future startAt: lastPushTime stays 0 so the first tick at/after startAt sends right away
+    const futureStart = Date.now() + 5 * 60 * 1000;
+    const resDelayed = await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: VALID_TOKEN_2, activityType: 'charging', startAt: futureStart })
+    });
+    assert.equal(resDelayed.statusCode, 200);
+    const delayedRow = fake.store.get(VALID_TOKEN_2);
+    assert.equal(delayedRow.startAt, Math.floor(futureStart));
+    assert.equal(delayedRow.lastPushTime, 0);
+
+    // Immediate cron tick should skip both rows
+    const wakeRes = await handler.sendWakeUps();
+    assert.equal(wakeRes.statusCode, 200);
+    assert.deepEqual(sentTokens, []);
+
+    // Once startAt is reached, the delayed row fires on the first tick
+    delayedRow.startAt = Date.now() - 1000;
+    fake.store.set(VALID_TOKEN_2, delayedRow);
+    await handler.sendWakeUps();
+    assert.deepEqual(sentTokens, [VALID_TOKEN_2]);
+});

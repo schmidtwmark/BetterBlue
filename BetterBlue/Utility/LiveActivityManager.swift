@@ -184,18 +184,53 @@ final class LiveActivityManager {
             // ActivityKit work happens outside the per-iteration context
             // scope so the push doesn't extend the SwiftData lock-hold window.
             do {
-                if let fetched = try await updateVehicleStatus(
+                let existingActivity = Self.activity(forVIN: target.vin, vehicleId: target.vehicleId)
+                let existingActivityType = existingActivity?.content.state.activityType
+                let existingSyncDate = existingActivity?.content.state.status.syncDate
+
+                guard var fetched = try await updateVehicleStatus(
                     vin: target.vin, vehicleId: target.vehicleId, container: container
-                ) {
-                    // Authoritative: only refresh when this fetch confirms the
-                    // vehicle is still in the activity's state; otherwise end the
-                    // activity so the backend stops waking us (BetterBlue#88).
-                    await refreshOrRetireActivity(for: fetched.1, status: fetched.0)
-                } else {
+                ) else {
                     // No vehicle/account for this VIN — the activity is orphaned
                     // (e.g. the vehicle was removed). End it so wakeups stop.
                     await retireActivity(forVIN: target.vin, vehicleId: target.vehicleId, reason: "vehicle or account not found")
+                    continue
                 }
+
+                // Automaker cached endpoints can lag behind a recent live fetch
+                // (e.g. right after manually starting a charge) and return a
+                // snapshot older than what the Live Activity already displays.
+                // Ignore strictly older cached snapshots rather than regressing
+                // or prematurely retiring the card.
+                if let existingSyncDate,
+                   let incomingSyncDate = fetched.0.syncDate,
+                   incomingSyncDate < existingSyncDate {
+                    AppLogger.liveActivity.info(
+                        "Ignoring stale cached status for \(target.vin.prefix(8), privacy: .public) (incoming \(incomingSyncDate, privacy: .public) < current \(existingSyncDate, privacy: .public))"
+                    )
+                    continue
+                }
+
+                // Before retiring a charging Live Activity on a cached
+                // `charging == false` reading, confirm once directly with the
+                // vehicle (`cached: false`). Cached endpoints occasionally lag
+                // or return a transient non-charging snapshot mid-charge.
+                if existingActivityType == .charging,
+                   !Self.isStillLive(activityType: .charging, status: fetched.0) {
+                    AppLogger.liveActivity.info(
+                        "Cached wakeup reported charging inactive for \(target.vin.prefix(8), privacy: .public); verifying live before retiring"
+                    )
+                    if let live = try await updateVehicleStatus(
+                        vin: target.vin, vehicleId: target.vehicleId, container: container, cached: false
+                    ) {
+                        fetched = live
+                    }
+                }
+
+                // Authoritative: only refresh when this fetch confirms the
+                // vehicle is still in the activity's state; otherwise end the
+                // activity so the backend stops waking us (BetterBlue#88).
+                await refreshOrRetireActivity(for: fetched.1, status: fetched.0)
             } catch {
                 AppLogger.liveActivity.error(
                     "Error updating Live Activity for \(target.vin.prefix(8), privacy: .public): \(error)"
@@ -218,6 +253,18 @@ final class LiveActivityManager {
     /// Set well beyond any realistic charge session (~24h at one wakeup/minute).
     private static let maxWakeups = 1440
 
+    nonisolated static func isStillLive(activityType: LiveActivityType, status: VehicleStatus) -> Bool {
+        switch activityType {
+        case .charging:
+            // Waiting for the schedule keeps a charging card: the charge
+            // is coming, and the card says when.
+            return status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true
+        case .climate: return status.climateStatus.airControlOn
+        case .debug: return true // manually controlled; never auto-end
+        case .none: return false
+        }
+    }
+
     /// Refresh the activity **only** if this wakeup's fresh status confirms
     /// the vehicle is still in the activity's state; otherwise end it.
     /// Being authoritative here — rather than trusting the
@@ -230,16 +277,7 @@ final class LiveActivityManager {
         }
 
         let state = activity.content.state
-        let stillLive: Bool
-        switch state.activityType {
-        case .charging:
-            // Waiting for the schedule keeps a charging card: the charge
-            // is coming, and the card says when.
-            stillLive = status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true
-        case .climate: stillLive = status.climateStatus.airControlOn
-        case .debug: stillLive = true // manually controlled; never auto-end
-        case .none: stillLive = false
-        }
+        let stillLive = Self.isStillLive(activityType: state.activityType, status: status)
 
         guard stillLive else {
             await retireActivity(forVIN: vehicle.vin, vehicleId: vehicle.id, reason: "vehicle no longer in activity state")
@@ -377,8 +415,16 @@ final class LiveActivityManager {
             updateLiveActivity: false
         )
 
-        vehicle.updateStatus(with: status)
-        try context.save()
+        let isOlderCachedSnapshot: Bool = {
+            guard cached,
+                  let incoming = status.syncDate,
+                  let existing = vehicle.syncDate else { return false }
+            return incoming < existing
+        }()
+        if !isOlderCachedSnapshot {
+            vehicle.updateStatus(with: status)
+            try context.save()
+        }
         return (status, VehicleSnapshot(vehicle))
     }
 
@@ -388,6 +434,16 @@ final class LiveActivityManager {
         #if canImport(ActivityKit)
         guard AppSettings.liveLiveActivitiesEnabled() else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+
+        if let existing = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id),
+           let existingSyncDate = existing.content.state.status.syncDate,
+           let incomingSyncDate = status.syncDate,
+           incomingSyncDate < existingSyncDate {
+            AppLogger.liveActivity.info(
+                "Ignoring older status in updateActivity for \(vehicle.vin.prefix(8), privacy: .public) (incoming \(incomingSyncDate, privacy: .public) < current \(existingSyncDate, privacy: .public))"
+            )
+            return
+        }
 
         var type: LiveActivityType = .none
 
@@ -600,12 +656,30 @@ final class LiveActivityManager {
         #endif
     }
 
+    /// Minimum delay before the first backend wakeup push when a charging
+    /// Live Activity starts with fresh status. Matches the backend's 5-minute
+    /// charging interval so the cron doesn't wake the app seconds after a
+    /// start-charge command while automaker cached endpoints still lag.
+    nonisolated static let initialChargingWakeupDelay: TimeInterval = 5 * 60
+
     /// When the backend should start waking us for this status: the
     /// expected charge start for a car waiting on its schedule (no point
-    /// polling a car that won't change for hours), now otherwise.
-    nonisolated static func wakeupStart(for status: VehicleStatus, now: Date = Date()) -> Date? {
-        guard let ev = status.evStatus, ev.isWaitingForScheduledCharge else { return nil }
-        return ev.expectedChargeStart(after: now)
+    /// polling a car that won't change for hours), one charging interval
+    /// out when deferring the initial wakeup for a freshly-updated charging
+    /// card, or now otherwise.
+    nonisolated static func wakeupStart(
+        for status: VehicleStatus,
+        activityType: LiveActivityType = .charging,
+        deferInitialChargingWakeup: Bool = false,
+        now: Date = Date()
+    ) -> Date? {
+        if let ev = status.evStatus, ev.isWaitingForScheduledCharge {
+            return ev.expectedChargeStart(after: now)
+        }
+        if deferInitialChargingWakeup && activityType == .charging {
+            return now.addingTimeInterval(initialChargingWakeupDelay)
+        }
+        return nil
     }
 
     private func startOrUpdateActivity(
@@ -654,7 +728,12 @@ final class LiveActivityManager {
                 || lastBackendRegistrationDate.map { Date().timeIntervalSince($0) >= Self.backendReregisterInterval } ?? true
             if (type == .charging && wasWaiting != isWaiting)
                 || (Self.isAppActive && (type == .charging || type == .debug) && registrationStale) {
-                Task { await registerWithBackend(activityType: type, startAt: Self.wakeupStart(for: status)) }
+                Task {
+                    await registerWithBackend(
+                        activityType: type,
+                        startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
+                    )
+                }
             }
         } else {
             let contentState = VehicleActivityAttributes.ContentState(
@@ -681,7 +760,10 @@ final class LiveActivityManager {
                 )
                 // Register with backend for wakeup pushes with the activity type
                 Task {
-                    await registerWithBackend(activityType: type, startAt: Self.wakeupStart(for: status))
+                    await registerWithBackend(
+                        activityType: type,
+                        startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
+                    )
                 }
             } catch {
                 AppLogger.liveActivity.error("Error requesting activity: \(error)")
@@ -1092,7 +1174,10 @@ final class LiveActivityManager {
         }
 
         if anyCharging {
-            await registerWithBackend(activityType: .charging)
+            await registerWithBackend(
+                activityType: .charging,
+                startAt: Date().addingTimeInterval(Self.initialChargingWakeupDelay)
+            )
         }
         // Still waiting: let the backend's next attempt look again.
         if anyCharging || !anyWaiting {

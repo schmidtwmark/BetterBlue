@@ -306,7 +306,11 @@ exports.registerWakeUp = async (event) => {
             ? Math.floor(startAt)
             : 0;
 
-        // Store the push token with activity type for interval-based wakeups
+        // Store the push token with activity type for interval-based wakeups.
+        // When no future startAt is supplied, seed lastPushTime to `now` so
+        // freshly-registered charging activities wait one full interval before
+        // their first wakeup instead of firing on the next 1-minute cron tick
+        // while automaker cached endpoints may still lag behind start-charge.
         await dynamodb.put({
             TableName: TABLE_NAME,
             Item: {
@@ -314,7 +318,7 @@ exports.registerWakeUp = async (event) => {
                 activityType: resolvedType,
                 startTime: now,
                 startAt: delayedStart,
-                lastPushTime: 0,
+                lastPushTime: delayedStart ? 0 : now,
                 wakeupCount: 0,
                 status: 'active'
             }
