@@ -17,7 +17,7 @@ COPY Server/Sources/BetterBluePushRelay ./Server/Sources/BetterBluePushRelay
 COPY Server/Tests ./Server/Tests
 
 WORKDIR /build/Server
-RUN swift build -c release --product BetterBluePushRelay --static-swift-stdlib
+RUN swift build --build-system native -c release --product BetterBluePushRelay --static-swift-stdlib
 
 FROM ubuntu:24.04 AS runtime
 
