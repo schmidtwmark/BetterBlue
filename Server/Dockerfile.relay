@@ -35,7 +35,6 @@ RUN mkdir -p /data && chown betterblue:betterblue /data
 
 COPY --from=builder --chown=betterblue:betterblue /build/Server/.build/release/BetterBluePushRelay /app/BetterBluePushRelay
 
-USER betterblue:betterblue
 ENV HOST=0.0.0.0
 ENV PORT=8080
 ENV SQLITE_PATH=/data/relay.sqlite
@@ -44,4 +43,6 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/${PORT:-8080} && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
 
-ENTRYPOINT ["/app/BetterBluePushRelay"]
+# Railway mounts empty volumes as root:root; ensure /data is writable by the
+# unprivileged `betterblue` user before dropping privileges.
+ENTRYPOINT ["/bin/sh", "-c", "mkdir -p /data && chown -R betterblue:betterblue /data && exec setpriv --reuid=betterblue --regid=betterblue --clear-groups /app/BetterBluePushRelay"]
