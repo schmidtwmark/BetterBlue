@@ -14,6 +14,7 @@ COPY Server/Sources/CSQLite ./Server/Sources/CSQLite
 COPY Server/Sources/BetterBlueServerShared ./Server/Sources/BetterBlueServerShared
 COPY Server/Sources/BetterBluePushRelayCore ./Server/Sources/BetterBluePushRelayCore
 COPY Server/Sources/BetterBluePushRelay ./Server/Sources/BetterBluePushRelay
+COPY Server/Tests ./Server/Tests
 
 WORKDIR /build/Server
 RUN swift build -c release --product BetterBluePushRelay --static-swift-stdlib
