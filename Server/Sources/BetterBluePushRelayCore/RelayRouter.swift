@@ -1,0 +1,147 @@
+import BetterBlueServerShared
+import Foundation
+import HTTPTypes
+import Hummingbird
+import NIOCore
+
+public enum RelayRouter {
+    private static let maxRequestBodyBytes = 16 * 1024
+
+    public static func build(engine: RelayEngine, config: RelayConfig) -> Router<BasicRequestContext> {
+        let router = Router()
+        router.addMiddleware {
+            CORSMiddleware()
+        }
+
+        router.get("/health") { _, _ -> Response in
+            let body = await engine.health()
+            return jsonResponse(status: .ok, body: body)
+        }
+
+        router.get("/admin/stats") { request, _ -> Response in
+            guard let expected = config.adminToken else {
+                return jsonResponse(status: .notFound, body: ErrorResponse(error: "Admin stats disabled"))
+            }
+            guard let authHeader = request.headers[.authorization],
+                  authHeader == "Bearer \(expected)" else {
+                return jsonResponse(status: .unauthorized, body: ErrorResponse(error: "Unauthorized"))
+            }
+            do {
+                let stats = try await engine.stats()
+                return jsonResponse(status: .ok, body: stats)
+            } catch {
+                return jsonResponse(status: .internalServerError, body: ErrorResponse(error: "Failed to load stats"))
+            }
+        }
+
+        router.post("/wakeup") { request, _ -> Response in
+            guard let body: WakeupRegisterRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.registerWakeup(body))
+        }
+
+        router.post("/wakeup/unregister") { request, _ -> Response in
+            guard let body: PushTokenRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.unregisterWakeup(body))
+        }
+
+        router.post("/nightly") { request, _ -> Response in
+            guard let body: NightlyRegisterRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.registerNightly(body))
+        }
+
+        router.post("/nightly/unregister") { request, _ -> Response in
+            guard let body: PushTokenRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.unregisterNightly(body))
+        }
+
+        router.post("/nightly/ack") { request, _ -> Response in
+            guard let body: NightlyAckRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.ackNightly(body))
+        }
+
+        router.post("/liveactivity/start") { request, _ -> Response in
+            guard let body: LiveActivityStartRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.startLiveActivity(body, clientIP: extractClientIP(request)))
+        }
+
+        router.post("/liveactivity/push") { request, _ -> Response in
+            guard let body: LiveActivityPushRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.pushLiveActivity(body, clientIP: extractClientIP(request)))
+        }
+
+        return router
+    }
+
+    private static func extractClientIP(_ request: Request) -> String {
+        if let forwarded = request.headers[HTTPField.Name("X-Forwarded-For")!],
+           let first = forwarded.split(separator: ",").first {
+            return first.trimmingCharacters(in: .whitespaces)
+        }
+        return "unknown"
+    }
+
+    private static func decodeBody<T: Decodable>(_ request: Request) async -> T? {
+        guard let buffer = try? await request.body.collect(upTo: maxRequestBodyBytes) else {
+            return nil
+        }
+        let data = Data(buffer.readableBytesView)
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func outcomeResponse<T: Encodable>(_ outcome: RelayOutcome<T>) -> Response {
+        switch outcome {
+        case .ok(let value): jsonResponse(status: .ok, body: value)
+        case .badRequest(let err): jsonResponse(status: .badRequest, body: err)
+        case .notFound(let err): jsonResponse(status: .notFound, body: err)
+        case .payloadTooLarge(let err): jsonResponse(status: .contentTooLarge, body: err)
+        case .tooManyRequests(let err): jsonResponse(status: .tooManyRequests, body: err)
+        case .badGateway(let err): jsonResponse(status: .badGateway, body: err)
+        case .internalError(let err): jsonResponse(status: .internalServerError, body: err)
+        }
+    }
+
+    private static func jsonResponse<T: Encodable>(status: HTTPResponse.Status, body: T) -> Response {
+        let data = (try? JSONEncoder().encode(body)) ?? Data("{\"error\":\"encoding\"}".utf8)
+        var headers = HTTPFields()
+        headers[.contentType] = "application/json"
+        return Response(
+            status: status,
+            headers: headers,
+            body: .init(byteBuffer: ByteBuffer(bytes: data))
+        )
+    }
+}
+
+/// Minimal CORS middleware matching the legacy API Gateway configuration.
+struct CORSMiddleware<Context: RequestContext>: RouterMiddleware {
+    func handle(
+        _ request: Request,
+        context: Context,
+        next: (Request, Context) async throws -> Response
+    ) async throws -> Response {
+        if request.method == .options {
+            var headers = HTTPFields()
+            headers[HTTPField.Name("Access-Control-Allow-Origin")!] = "*"
+            headers[HTTPField.Name("Access-Control-Allow-Methods")!] = "GET, POST, OPTIONS"
+            headers[HTTPField.Name("Access-Control-Allow-Headers")!] = "Content-Type, Authorization"
+            return Response(status: .noContent, headers: headers)
+        }
+        var response = try await next(request, context)
+        response.headers[HTTPField.Name("Access-Control-Allow-Origin")!] = "*"
+        return response
+    }
+}

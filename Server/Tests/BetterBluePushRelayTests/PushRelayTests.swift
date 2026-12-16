@@ -1,0 +1,376 @@
+import BetterBluePushRelayCore
+import BetterBlueServerShared
+import Foundation
+import HTTPTypes
+import Hummingbird
+import HummingbirdTesting
+import NIOCore
+import Testing
+
+private let validTokenA = String(repeating: "a", count: 64)
+private let validTokenB = String(repeating: "b", count: 64)
+private let validTokenC = String(repeating: "c", count: 64)
+
+private actor MockAPNSSender: APNSSender {
+    nonisolated let isConfigured: Bool
+    struct BackgroundCall: Sendable, Equatable {
+        let token: String
+        let payload: [String: Bool]
+        let expiry: Int
+    }
+    struct LiveStartCall: Sendable, Equatable {
+        let token: String
+        let attributesType: String
+        let attributes: JSONValue
+        let contentState: JSONValue
+        let alert: LiveActivityAlert
+        let staleDate: Int?
+    }
+    struct LiveUpdateCall: Sendable, Equatable {
+        let token: String
+        let event: LiveActivityPushEvent
+        let contentState: JSONValue
+        let staleDate: Int?
+        let dismissalDate: Int?
+    }
+
+    var backgroundCalls: [BackgroundCall] = []
+    var liveStartCalls: [LiveStartCall] = []
+    var liveUpdateCalls: [LiveUpdateCall] = []
+    var nextResultsByToken: [String: APNSSendResult] = [:]
+    var onSendHook: (@Sendable (String) async -> Void)?
+
+    init(isConfigured: Bool = true) {
+        self.isConfigured = isConfigured
+    }
+
+    func setResult(_ result: APNSSendResult, for token: String) {
+        nextResultsByToken[token] = result
+    }
+
+    func setOnSendHook(_ hook: (@Sendable (String) async -> Void)?) {
+        onSendHook = hook
+    }
+
+    func sendBackgroundWakeup(
+        deviceToken: String,
+        payload: [String: Bool],
+        expiryEpochSeconds: Int
+    ) async -> APNSSendResult {
+        backgroundCalls.append(BackgroundCall(token: deviceToken, payload: payload, expiry: expiryEpochSeconds))
+        if let hook = onSendHook { await hook(deviceToken) }
+        return nextResultsByToken[deviceToken] ?? .sent
+    }
+
+    func sendLiveActivityStart(
+        pushToStartToken: String,
+        attributesType: String,
+        attributes: JSONValue,
+        contentState: JSONValue,
+        alert: LiveActivityAlert,
+        staleDateEpoch: Int?,
+        expiryEpochSeconds: Int
+    ) async -> APNSSendResult {
+        liveStartCalls.append(LiveStartCall(
+            token: pushToStartToken,
+            attributesType: attributesType,
+            attributes: attributes,
+            contentState: contentState,
+            alert: alert,
+            staleDate: staleDateEpoch
+        ))
+        return nextResultsByToken[pushToStartToken] ?? .sent
+    }
+
+    func sendLiveActivityUpdateOrEnd(
+        deviceToken: String,
+        event: LiveActivityPushEvent,
+        contentState: JSONValue,
+        staleDateEpoch: Int?,
+        dismissalDateEpoch: Int?,
+        alert: LiveActivityAlert?,
+        expiryEpochSeconds: Int
+    ) async -> APNSSendResult {
+        liveUpdateCalls.append(LiveUpdateCall(
+            token: deviceToken,
+            event: event,
+            contentState: contentState,
+            staleDate: staleDateEpoch,
+            dismissalDate: dismissalDateEpoch
+        ))
+        return nextResultsByToken[deviceToken] ?? .sent
+    }
+
+    func shutdown() async throws {}
+}
+
+@Suite("BetterBlueServerShared & Push Relay Tests")
+struct PushRelayTests {
+    @Test("AES-256-GCM LiveActivityCipher round-trips JSON and rejects tampered boxes / wrong keys")
+    func cipherRoundTrip() throws {
+        struct SampleState: Codable, Equatable {
+            let soc: Int
+            let powerKW: Double
+            let charging: Bool
+        }
+        let keyB64 = LiveActivityCipher.generateKeyBase64()
+        let key = try LiveActivityCipher.parseKey(base64: keyB64)
+        let original = SampleState(soc: 72, powerKW: 9.2, charging: true)
+
+        let encrypted = try LiveActivityCipher.encryptJSON(original, key: key)
+        #expect(!encrypted.contains("72"))
+        #expect(!encrypted.contains("9.2"))
+
+        let decrypted = try LiveActivityCipher.decryptJSON(SampleState.self, from: encrypted, key: key)
+        #expect(decrypted == original)
+
+        // Wrong key must fail
+        let otherKey = try LiveActivityCipher.parseKey(base64: LiveActivityCipher.generateKeyBase64())
+        #expect(throws: LiveActivityCipher.CipherError.invalidCiphertext) {
+            _ = try LiveActivityCipher.decryptJSON(SampleState.self, from: encrypted, key: otherKey)
+        }
+
+        // Tampered ciphertext must fail
+        var bytes = Data(base64Encoded: encrypted)!
+        bytes[bytes.count - 1] ^= 0xFF
+        #expect(throws: LiveActivityCipher.CipherError.invalidCiphertext) {
+            _ = try LiveActivityCipher.decrypt(bytes.base64EncodedString(), key: key)
+        }
+    }
+
+    @Test("Rejects invalid push tokens and unsupported activity types across endpoints")
+    func validationRejectsBadInputs() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "development")
+        let engine = RelayEngine(store: store, apns: apns, config: config)
+        let router = RelayRouter.build(engine: engine, config: config)
+        let app = Application(router: router)
+
+        try await app.test(.router) { client in
+            for badToken in ["", "too-short", "nightly#\(validTokenA)", "not-hex-zzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+                let body = try JSONEncoder().encode(WakeupRegisterRequest(pushToken: badToken))
+                try await client.execute(
+                    uri: "/wakeup",
+                    method: .post,
+                    body: ByteBuffer(bytes: body)
+                ) { res in
+                    #expect(res.status == .badRequest)
+                }
+            }
+
+            let climateBody = try JSONEncoder().encode(
+                WakeupRegisterRequest(pushToken: validTokenA, activityType: "climate")
+            )
+            try await client.execute(
+                uri: "/wakeup",
+                method: .post,
+                body: ByteBuffer(bytes: climateBody)
+            ) { res in
+                #expect(res.status == .badRequest)
+            }
+
+            // Malformed JSON
+            try await client.execute(
+                uri: "/wakeup",
+                method: .post,
+                body: ByteBuffer(string: "{bad json")
+            ) { res in
+                #expect(res.status == .badRequest)
+            }
+        }
+    }
+
+    @Test("Adaptive charging intervals, startAt deferral, expiry, and invalid token cleanup")
+    func adaptiveWakeupScheduling() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "development")
+        let engine = RelayEngine(store: store, apns: apns, config: config)
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // L3 fast charger (2 min) without startAt -> seeds lastPushTime = t0
+        let r1 = await engine.registerWakeup(
+            WakeupRegisterRequest(pushToken: validTokenA, activityType: "charging", intervalMinutes: 2),
+            now: t0
+        )
+        guard case .ok = r1 else { Issue.record("Expected ok"); return }
+
+        // L1 slow charger (15 min) with explicit startAt = t0 + 5 min -> lastPushTime = 0
+        let r2 = await engine.registerWakeup(
+            WakeupRegisterRequest(
+                pushToken: validTokenB,
+                activityType: "charging",
+                startAt: (t0.timeIntervalSince1970 + 300) * 1000,
+                intervalMinutes: 15
+            ),
+            now: t0
+        )
+        guard case .ok = r2 else { Issue.record("Expected ok"); return }
+
+        // Out-of-range interval clamps (999 -> 30) and debug ignores intervalMinutes (always 1)
+        _ = await engine.registerWakeup(
+            WakeupRegisterRequest(pushToken: validTokenC, activityType: "charging", intervalMinutes: 999),
+            now: t0
+        )
+        let rows = try await store.listWakeups()
+        #expect(rows.first(where: { $0.pushToken == validTokenC })?.intervalMinutes == 30)
+
+        // Tick at t0 + 30s: both A (deferred 2m via lastPushTime) and B (startAt +5m) skipped
+        let tick1 = await engine.tick(now: t0.addingTimeInterval(30))
+        #expect(tick1.wakeupsSent == 0)
+        #expect(tick1.wakeupsSkipped == 3)
+
+        // Tick at t0 + 2m: A (L3 2m) fires with 120s expiry; B & C stay skipped
+        let tick2 = await engine.tick(now: t0.addingTimeInterval(120))
+        #expect(tick2.wakeupsSent == 1)
+        let callsAfterTick2 = await apns.backgroundCalls
+        #expect(callsAfterTick2.count == 1)
+        #expect(callsAfterTick2[0].token == validTokenA)
+        #expect(callsAfterTick2[0].expiry == Int(t0.addingTimeInterval(120).timeIntervalSince1970) + 120)
+
+        // Simulate APNs 410 invalid token on B at t0 + 5m -> B deleted automatically
+        await apns.setResult(.failed(status: 410, reason: "DeviceTokenNotForTopic", isInvalidToken: true), for: validTokenB)
+        _ = await engine.tick(now: t0.addingTimeInterval(305))
+        let remainingAfterInvalid = try await store.listWakeups()
+        #expect(!remainingAfterInvalid.contains(where: { $0.pushToken == validTokenB }))
+
+        // Simulate concurrent unregister during APNs send for A -> row must NOT be resurrected
+        await apns.setOnSendHook { token in
+            if token == validTokenA {
+                try? await store.deleteWakeup(pushToken: validTokenA)
+            }
+        }
+        _ = await engine.tick(now: t0.addingTimeInterval(430))
+        let remainingAfterUnreg = try await store.listWakeups()
+        #expect(!remainingAfterUnreg.contains(where: { $0.pushToken == validTokenA }))
+    }
+
+    @Test("Nightly registration preserves ackedNight on re-sync and fires on schedule")
+    func nightlySchedulingAndAck() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "development")
+        let engine = RelayEngine(store: store, apns: apns, config: config)
+
+        // 2026-12-13T05:00:00Z == 23:00 America/Chicago (CST, UTC-6) on 2026-12-12
+        let elevenPM = ISO8601DateFormatter().date(from: "2026-12-13T05:00:00Z")!
+
+        _ = await engine.registerNightly(
+            NightlyRegisterRequest(pushToken: validTokenA, time: "23:00", timeZone: "America/Chicago"),
+            now: elevenPM.addingTimeInterval(-3600)
+        )
+
+        // At 23:00 -> attempt 0 fires
+        let tick1 = await engine.tick(now: elevenPM)
+        #expect(tick1.nightlySent == 1)
+
+        // Ack for tonight
+        let ackRes = await engine.ackNightly(
+            NightlyAckRequest(pushToken: validTokenA, outcome: "charging"),
+            now: elevenPM.addingTimeInterval(60)
+        )
+        guard case .ok = ackRes else { Issue.record("Expected ack ok"); return }
+
+        // Re-sync nightly time during same night -> must preserve ackedNight!
+        _ = await engine.registerNightly(
+            NightlyRegisterRequest(pushToken: validTokenA, time: "23:05", timeZone: "America/Chicago"),
+            now: elevenPM.addingTimeInterval(120)
+        )
+        let row = try await store.getNightly(deviceToken: validTokenA)
+        #expect(row?.clockTime == "23:05")
+        #expect(row?.ackedNight == "2026-12-12")
+
+        // Next tick at 23:10 must NOT re-fire because ackedNight was preserved
+        let tick2 = await engine.tick(now: elevenPM.addingTimeInterval(600))
+        #expect(tick2.nightlySent == 0)
+    }
+
+    @Test("Stateless E2EE /liveactivity/push relays start, update, end and enforces rate limits")
+    func liveActivityPushRelay() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "production", adminToken: "secret-admin")
+        let engine = RelayEngine(
+            store: store,
+            apns: apns,
+            config: config,
+            relayTokenRateLimiter: SlidingWindowRateLimiter(maxRequests: 3, windowSeconds: 60),
+            relayIPRateLimiter: SlidingWindowRateLimiter(maxRequests: 10, windowSeconds: 60)
+        )
+        let router = RelayRouter.build(engine: engine, config: config)
+        let app = Application(router: router)
+
+        let key = try LiveActivityCipher.parseKey(base64: LiveActivityCipher.generateKeyBase64())
+        let ciphertext = try LiveActivityCipher.encrypt(Data("{\"soc\":80}".utf8), key: key)
+
+        try await app.test(.router) { client in
+            // Health check
+            try await client.execute(uri: "/health", method: .get) { res in
+                #expect(res.status == .ok)
+                let health = try JSONDecoder().decode(HealthResponse.self, from: Data(res.body.readableBytesView))
+                #expect(health.status == "ok")
+                #expect(health.environment == "production")
+                #expect(health.apnsConfigured == true)
+            }
+
+            // Start event with encryptedPayload
+            let startBody = try JSONEncoder().encode(LiveActivityPushRequest(
+                pushToken: validTokenA,
+                event: .start,
+                attributes: .object(["vehicleId": .string("00000000-0000-0000-0000-000000000001")]),
+                contentState: .object(["encryptedPayload": .string(ciphertext)])
+            ))
+            try await client.execute(uri: "/liveactivity/push", method: .post, body: ByteBuffer(bytes: startBody)) { res in
+                #expect(res.status == .ok)
+            }
+
+            // Update event
+            let updateBody = try JSONEncoder().encode(LiveActivityPushRequest(
+                pushToken: validTokenA,
+                event: .update,
+                contentState: .object(["encryptedPayload": .string(ciphertext)])
+            ))
+            try await client.execute(uri: "/liveactivity/push", method: .post, body: ByteBuffer(bytes: updateBody)) { res in
+                #expect(res.status == .ok)
+            }
+
+            // End event with dismissalDate
+            let endBody = try JSONEncoder().encode(LiveActivityPushRequest(
+                pushToken: validTokenA,
+                event: .end,
+                contentState: .object(["encryptedPayload": .string(ciphertext)]),
+                dismissalDate: Date().timeIntervalSince1970 + 30
+            ))
+            try await client.execute(uri: "/liveactivity/push", method: .post, body: ByteBuffer(bytes: endBody)) { res in
+                #expect(res.status == .ok)
+            }
+
+            // 4th request within window hits rate limit (429)
+            try await client.execute(uri: "/liveactivity/push", method: .post, body: ByteBuffer(bytes: updateBody)) { res in
+                #expect(res.status == .tooManyRequests)
+            }
+
+            // Admin stats require Bearer token
+            try await client.execute(uri: "/admin/stats", method: .get) { res in
+                #expect(res.status == .unauthorized)
+            }
+            try await client.execute(
+                uri: "/admin/stats",
+                method: .get,
+                headers: [.authorization: "Bearer secret-admin"]
+            ) { res in
+                #expect(res.status == .ok)
+                let stats = try JSONDecoder().decode(RelayStatsResponse.self, from: Data(res.body.readableBytesView))
+                #expect(stats.totalLiveActivityPushesRelayed == 3)
+                #expect(stats.activeWakeups == 0)
+            }
+        }
+
+        // Stateless: nothing stored in SQLite for relayed Live Activity pushes
+        #expect(try await store.listWakeups().isEmpty)
+        #expect(await apns.liveStartCalls.count == 1)
+        #expect(await apns.liveUpdateCalls.count == 2)
+    }
+}
