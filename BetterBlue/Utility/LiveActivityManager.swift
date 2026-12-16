@@ -32,6 +32,7 @@ final class LiveActivityManager {
     private var deviceToken: String? = UserDefaults.standard.string(forKey: LiveActivityManager.deviceTokenKey)
     private var isRegisteredWithBackend = false
     private var lastBackendRegistrationDate: Date?
+    private var lastRegisteredIntervalMinutes: Int?
     private var isObservingPushToStartTokens = false
     private var commandPollTasksByVIN: [String: Task<Void, Never>] = [:]
 
@@ -41,14 +42,49 @@ final class LiveActivityManager {
     /// (BetterBlue#138).
     private static let backendReregisterInterval: TimeInterval = 15 * 60
 
-    /// How long an update's numbers count as current. Charging wakeups
-    /// come every 5 minutes, so this is several missed in a row. Past it,
-    /// iOS marks the card stale (`context.isStale`) and it greys out
-    /// instead of passing a frozen reading off as live. Wakeups can stop
-    /// with nothing on the phone running to say so: iOS throttles or drops
-    /// background pushes, the backend expires its row after 8 hours, and a
-    /// force-quit app isn't woken at all.
-    nonisolated static let staleInterval: TimeInterval = 25 * 60
+    /// Adaptive charging wakeup intervals (minutes) based on plug type and
+    /// power so L3 fast charges stay live while multi-hour L1/L2 sessions stay
+    /// inside iOS's silent background push budget.
+    nonisolated static let dcFastChargeWakeupMinutes = 2
+    nonisolated static let level2ChargeWakeupMinutes = 10
+    nonisolated static let level1ChargeWakeupMinutes = 15
+
+    /// Power threshold (kW) above which a session is treated as L3 DC fast
+    /// charging even if the automaker omits the DC plug code (e.g. EU CCS2).
+    nonisolated static let dcFastChargePowerThresholdKW: Double = 25.0
+    /// Power threshold (kW) below which a non-DC session is treated as L1.
+    nonisolated static let level1ChargePowerThresholdKW: Double = 3.0
+
+    /// Chooses the backend wakeup cadence for `status`. Detects DC fast
+    /// chargers immediately from `knownPlugType == .dcCharger` even while
+    /// ramping up at 0 kW, and falls back to power thresholds for `.unknownPlug`.
+    nonisolated static func wakeupIntervalMinutes(
+        for status: VehicleStatus,
+        activityType: LiveActivityType = .charging
+    ) -> Int {
+        guard activityType == .charging else { return 1 }
+        guard let ev = status.evStatus else { return level2ChargeWakeupMinutes }
+        if ev.knownPlugType == .dcCharger || ev.chargeSpeed >= dcFastChargePowerThresholdKW {
+            return dcFastChargeWakeupMinutes
+        }
+        if ev.chargeSpeed > 0 && ev.chargeSpeed < level1ChargePowerThresholdKW {
+            return level1ChargeWakeupMinutes
+        }
+        return level2ChargeWakeupMinutes
+    }
+
+    /// Default stale interval when no charging-speed context is available.
+    /// Past it, iOS marks the card stale (`context.isStale`) and it greys out
+    /// instead of passing a frozen reading off as live.
+    nonisolated static let staleInterval: TimeInterval = 35 * 60
+
+    /// How long an update's numbers count as current for `status` — scales
+    /// with the wakeup interval (15 min for L3 DC, 35 min for L2 AC, 50 min
+    /// for L1 AC) so 2–3 delayed pushes don't prematurely grey out the card.
+    nonisolated static func staleInterval(for status: VehicleStatus) -> TimeInterval {
+        let minutes = wakeupIntervalMinutes(for: status, activityType: .charging)
+        return TimeInterval(max(15, minutes * 3 + 5) * 60)
+    }
 
     /// The stale date for content carrying a fresh status.
     nonisolated static func freshStaleDate() -> Date {
@@ -59,13 +95,14 @@ final class LiveActivityManager {
     /// schedule stays accurate until the charge is due, so its card goes
     /// stale only once that time has passed without an update.
     nonisolated static func staleDate(for status: VehicleStatus, now: Date = Date()) -> Date {
+        let interval = staleInterval(for: status)
         guard let ev = status.evStatus, ev.isWaitingForScheduledCharge else {
-            return now.addingTimeInterval(staleInterval)
+            return now.addingTimeInterval(interval)
         }
         guard let start = ev.expectedChargeStart(after: now) else {
             return now.addingTimeInterval(2 * 3600)
         }
-        return max(start, now).addingTimeInterval(staleInterval)
+        return max(start, now).addingTimeInterval(interval)
     }
 
     /// A card that has been up this long is replaced, not updated, when
@@ -83,6 +120,7 @@ final class LiveActivityManager {
         if tokenChanged {
             isRegisteredWithBackend = false
             lastBackendRegistrationDate = nil
+            lastRegisteredIntervalMinutes = nil
         }
         AppLogger.liveActivity.info("Device token set: \(token.prefix(12), privacy: .public)...")
 
@@ -91,8 +129,13 @@ final class LiveActivityManager {
         if let activity = Activity<VehicleActivityAttributes>.activities.first(where: Self.isLive),
            !isRegisteredWithBackend {
             let state = activity.content.state
+            let interval = Self.effectiveChargingIntervalMinutes(fallbackStatus: state.status, activityType: state.activityType)
             Task {
-                await registerWithBackend(activityType: state.activityType, startAt: Self.wakeupStart(for: state.status))
+                await registerWithBackend(
+                    activityType: state.activityType,
+                    intervalMinutes: interval,
+                    startAt: Self.wakeupStart(for: state.status, activityType: state.activityType)
+                )
             }
         }
         #endif
@@ -306,11 +349,34 @@ final class LiveActivityManager {
 
         if Self.shouldReplace(state: state, with: status),
            await replaceFromBackground(activity, vehicle: vehicle, status: status) {
+            let nextInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: .charging)
+            await registerWithBackend(
+                activityType: .charging,
+                intervalMinutes: nextInterval,
+                startAt: Self.wakeupStart(for: status, activityType: .charging, deferInitialChargingWakeup: true)
+            )
             return
         }
 
+        let previousInterval = Self.wakeupIntervalMinutes(for: state.status, activityType: state.activityType)
+        let nextInterval = Self.wakeupIntervalMinutes(for: status, activityType: state.activityType)
+        let wasWaiting = state.status.evStatus?.isWaitingForScheduledCharge == true
+        let isWaiting = status.evStatus?.isWaitingForScheduledCharge == true
+
         await refreshActivity(for: vehicle.vin, vehicleId: vehicle.id, status: status, incrementWakeup: true, vehicle: vehicle)
         AppLogger.liveActivity.info("Updated Live Activity for \(vehicle.vin.prefix(8), privacy: .public)")
+
+        // If the charging speed tier changed (e.g. EU CCS2 ramped up to DC
+        // fast-charge speeds, or settled onto L1) or a waiting car transitioned
+        // into charging, update the backend wakeup interval.
+        if state.activityType == .charging && (previousInterval != nextInterval || wasWaiting != isWaiting) {
+            let effectiveInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: .charging)
+            await registerWithBackend(
+                activityType: .charging,
+                intervalMinutes: effectiveInterval,
+                startAt: Self.wakeupStart(for: status, activityType: .charging, deferInitialChargingWakeup: true)
+            )
+        }
         #endif
     }
 
@@ -672,17 +738,11 @@ final class LiveActivityManager {
         #endif
     }
 
-    /// Minimum delay before the first backend wakeup push when a charging
-    /// Live Activity starts with fresh status. Matches the backend's 5-minute
-    /// charging interval so the cron doesn't wake the app seconds after a
-    /// start-charge command while automaker cached endpoints still lag.
-    nonisolated static let initialChargingWakeupDelay: TimeInterval = 5 * 60
-
     /// When the backend should start waking us for this status: the
     /// expected charge start for a car waiting on its schedule (no point
-    /// polling a car that won't change for hours), one charging interval
-    /// out when deferring the initial wakeup for a freshly-updated charging
-    /// card, or now otherwise.
+    /// polling a car that won't change for hours), one adaptive charging
+    /// interval out when deferring the initial wakeup for a freshly-updated
+    /// charging card, or now otherwise.
     nonisolated static func wakeupStart(
         for status: VehicleStatus,
         activityType: LiveActivityType = .charging,
@@ -693,10 +753,28 @@ final class LiveActivityManager {
             return ev.expectedChargeStart(after: now)
         }
         if deferInitialChargingWakeup && activityType == .charging {
-            return now.addingTimeInterval(initialChargingWakeupDelay)
+            let minutes = wakeupIntervalMinutes(for: status, activityType: activityType)
+            return now.addingTimeInterval(TimeInterval(minutes * 60))
         }
         return nil
     }
+
+    #if canImport(ActivityKit)
+    /// Picks the fastest (smallest) wakeup interval across all live charging
+    /// activities so a device with both an L3 and an L2 charge keeps up with
+    /// the faster session.
+    private nonisolated static func effectiveChargingIntervalMinutes(
+        fallbackStatus: VehicleStatus,
+        activityType: LiveActivityType
+    ) -> Int {
+        guard activityType == .charging else { return 1 }
+        let fallback = wakeupIntervalMinutes(for: fallbackStatus, activityType: .charging)
+        let activeChargingIntervals = Activity<VehicleActivityAttributes>.activities
+            .filter { Self.isLive($0) && $0.content.state.activityType == .charging }
+            .map { wakeupIntervalMinutes(for: $0.content.state.status, activityType: .charging) }
+        return activeChargingIntervals.min().map { min($0, fallback) } ?? fallback
+    }
+    #endif
 
     private func startOrUpdateActivity(
         for vehicle: BBVehicle,
@@ -740,13 +818,16 @@ final class LiveActivityManager {
             // foregrounded app refreshes an existing activity whose backend
             // registration may have expired or been dropped (BetterBlue#138).
             let isWaiting = status.evStatus?.isWaitingForScheduledCharge == true
+            let desiredInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: type)
+            let intervalChanged = type == .charging && lastRegisteredIntervalMinutes != desiredInterval
             let registrationStale = !isRegisteredWithBackend
                 || lastBackendRegistrationDate.map { Date().timeIntervalSince($0) >= Self.backendReregisterInterval } ?? true
-            if (type == .charging && wasWaiting != isWaiting)
+            if (type == .charging && (wasWaiting != isWaiting || intervalChanged))
                 || (Self.isAppActive && (type == .charging || type == .debug) && registrationStale) {
                 Task {
                     await registerWithBackend(
                         activityType: type,
+                        intervalMinutes: desiredInterval,
                         startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
                     )
                 }
@@ -775,9 +856,11 @@ final class LiveActivityManager {
                     pushType: nil // Updates come from the app itself, woken by the backend
                 )
                 // Register with backend for wakeup pushes with the activity type
+                let desiredInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: type)
                 Task {
                     await registerWithBackend(
                         activityType: type,
+                        intervalMinutes: desiredInterval,
                         startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
                     )
                 }
@@ -801,7 +884,11 @@ final class LiveActivityManager {
         return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 
-    private func registerWithBackend(activityType: LiveActivityType = .charging, startAt: Date? = nil) async {
+    private func registerWithBackend(
+        activityType: LiveActivityType = .charging,
+        intervalMinutes: Int? = nil,
+        startAt: Date? = nil
+    ) async {
         guard let deviceToken = deviceToken else {
             AppLogger.liveActivity.warning("No device token available for backend registration")
             return
@@ -823,6 +910,9 @@ final class LiveActivityManager {
             "pushToken": deviceToken,
             "activityType": activityType.rawValue  // "charging" or "debug"
         ]
+        if activityType == .charging, let intervalMinutes {
+            body["intervalMinutes"] = intervalMinutes
+        }
         if let startAt, startAt > Date() {
             // Milliseconds, like the backend's own timestamps.
             body["startAt"] = Int(startAt.timeIntervalSince1970 * 1000)
@@ -833,7 +923,9 @@ final class LiveActivityManager {
             if statusCode == 200 {
                 isRegisteredWithBackend = true
                 lastBackendRegistrationDate = Date()
-                AppLogger.liveActivity.info("Registered with backend for wakeup pushes (type: \(activityType.rawValue, privacy: .public))")
+                lastRegisteredIntervalMinutes = activityType == .charging ? intervalMinutes : 1
+                let intervalDesc = intervalMinutes.map { ", interval: \($0)m" } ?? ""
+                AppLogger.liveActivity.info("Registered with backend for wakeup pushes (type: \(activityType.rawValue, privacy: .public)\(intervalDesc, privacy: .public))")
             } else {
                 AppLogger.liveActivity.error("Backend registration failed: \(statusCode)")
             }
@@ -858,6 +950,7 @@ final class LiveActivityManager {
             if (200..<300).contains(statusCode) {
                 isRegisteredWithBackend = false
                 lastBackendRegistrationDate = nil
+                lastRegisteredIntervalMinutes = nil
                 AppLogger.liveActivity.info("Unregistered from backend")
             } else {
                 AppLogger.liveActivity.error("Backend unregistration failed: \(statusCode)")
@@ -1153,6 +1246,7 @@ final class LiveActivityManager {
 
         var anyCharging = false
         var anyWaiting = false
+        var fastestChargingInterval: Int?
         for target in targets {
             do {
                 guard let fetched = try await updateVehicleStatus(
@@ -1175,6 +1269,8 @@ final class LiveActivityManager {
                 guard let ev = status.evStatus else { continue }
                 if ev.charging {
                     anyCharging = true
+                    let interval = Self.wakeupIntervalMinutes(for: status, activityType: .charging)
+                    fastestChargingInterval = fastestChargingInterval.map { min($0, interval) } ?? interval
                     if Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id) != nil {
                         await refreshOrRetireActivity(for: vehicle, status: status)
                     } else {
@@ -1190,9 +1286,11 @@ final class LiveActivityManager {
         }
 
         if anyCharging {
+            let interval = fastestChargingInterval ?? Self.level2ChargeWakeupMinutes
             await registerWithBackend(
                 activityType: .charging,
-                startAt: Date().addingTimeInterval(Self.initialChargingWakeupDelay)
+                intervalMinutes: interval,
+                startAt: Date().addingTimeInterval(TimeInterval(interval * 60))
             )
         }
         // Still waiting: let the backend's next attempt look again.

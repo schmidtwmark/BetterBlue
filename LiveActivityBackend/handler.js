@@ -97,14 +97,28 @@ function describeAPNsFailure(failure) {
     return `${status} - ${reason}`;
 }
 
-// Wakeup intervals in minutes by activity type. Anything not listed
-// here is rejected at registration time (see registerWakeUp). Climate
-// was a testing-only path and is no longer accepted server-side.
+// Default wakeup intervals in minutes by activity type. Clients can also pass
+// an explicit `intervalMinutes` for `charging` (clamped to [MIN, MAX]) so L3
+// DC fast charges poll every 2 min while multi-hour L1/L2 charges poll every
+// 10-15 min to stay within iOS's silent background push budget.
 const WAKEUP_INTERVALS = {
-    debug: 1,      // 1 minute for debug
-    charging: 5,   // 5 minutes for charging
+    debug: 1,       // 1 minute for debug
+    charging: 10,   // default for legacy clients (L2 AC)
 };
+const MIN_CHARGING_INTERVAL_MINUTES = 2;
+const MAX_CHARGING_INTERVAL_MINUTES = 30;
 const SUPPORTED_ACTIVITY_TYPES = new Set(Object.keys(WAKEUP_INTERVALS));
+
+function resolveIntervalMinutes(activityType, requestedInterval) {
+    const defaultInterval = Object.hasOwn(WAKEUP_INTERVALS, activityType)
+        ? WAKEUP_INTERVALS[activityType]
+        : WAKEUP_INTERVALS.charging;
+    if (activityType !== 'charging' || !Number.isFinite(requestedInterval)) {
+        return defaultInterval;
+    }
+    const rounded = Math.round(requestedInterval);
+    return Math.min(MAX_CHARGING_INTERVAL_MINUTES, Math.max(MIN_CHARGING_INTERVAL_MINUTES, rounded));
+}
 
 // Registrations expire this long after their wakeups begin.
 const REGISTRATION_LIFETIME_MINUTES = 480;
@@ -280,7 +294,7 @@ exports.registerWakeUp = async (event) => {
     try {
         const parsed = parseJSONBody(event);
         if (!parsed.ok) return respond(400, { error: parsed.error });
-        const { pushToken, activityType, startAt } = parsed.value;
+        const { pushToken, activityType, startAt, intervalMinutes } = parsed.value;
 
         if (!isValidPushToken(pushToken)) {
             return respond(400, { error: 'Invalid or missing pushToken' });
@@ -306,6 +320,8 @@ exports.registerWakeUp = async (event) => {
             ? Math.floor(startAt)
             : 0;
 
+        const resolvedInterval = resolveIntervalMinutes(resolvedType, intervalMinutes);
+
         // Store the push token with activity type for interval-based wakeups.
         // When no future startAt is supplied, seed lastPushTime to `now` so
         // freshly-registered charging activities wait one full interval before
@@ -316,6 +332,7 @@ exports.registerWakeUp = async (event) => {
             Item: {
                 pushToken,
                 activityType: resolvedType,
+                intervalMinutes: resolvedInterval,
                 startTime: now,
                 startAt: delayedStart,
                 lastPushTime: delayedStart ? 0 : now,
@@ -324,9 +341,8 @@ exports.registerWakeUp = async (event) => {
             }
         }).promise();
 
-        const interval = WAKEUP_INTERVALS[resolvedType];
         const delay = delayedStart ? `, starting in ${Math.round((delayedStart - now) / 60000)}min` : '';
-        console.log(`✅ Registered device for wakeup pushes: ${pushToken.substring(0, 12)}... (type: ${resolvedType}, interval: ${interval}min${delay})`);
+        console.log(`✅ Registered device for wakeup pushes: ${pushToken.substring(0, 12)}... (type: ${resolvedType}, interval: ${resolvedInterval}min${delay})`);
 
         return respond(200, { success: true });
     } catch (error) {
@@ -390,9 +406,7 @@ exports.sendWakeUps = async () => {
                 }
 
                 const activityType = registration.activityType || 'charging';
-                const intervalMinutes = Object.hasOwn(WAKEUP_INTERVALS, activityType)
-                    ? WAKEUP_INTERVALS[activityType]
-                    : 5;
+                const intervalMinutes = resolveIntervalMinutes(activityType, registration.intervalMinutes);
 
                 // Wakeups begin at `startAt` when the app delayed them
                 // (a car waiting on its schedule), else at registration.
@@ -426,7 +440,7 @@ exports.sendWakeUps = async () => {
                 notification.topic = APNS_BUNDLE_ID;
                 notification.pushType = 'background';
                 notification.priority = 5; // Must be 5 for background pushes
-                notification.expiry = Math.floor(now / 1000) + 60; // 1 min expiry
+                notification.expiry = Math.floor(now / 1000) + Math.max(60, intervalMinutes * 60);
                 notification.contentAvailable = true;
                 notification.payload = {
                     liveActivityWakeup: true

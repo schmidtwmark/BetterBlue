@@ -224,3 +224,64 @@ test('registerWakeUp defers immediate first wakeup by one interval unless startA
     await handler.sendWakeUps();
     assert.deepEqual(sentTokens, [VALID_TOKEN_2]);
 });
+
+test('registerWakeUp and sendWakeUps support adaptive charging intervalMinutes with clamping and expiry', async () => {
+    const fake = makeFakeDynamo();
+    const sent = [];
+    const fakeApn = {
+        async send(notification, token) {
+            sent.push({ token, expiry: notification.expiry });
+            return { sent: [{ device: token }], failed: [] };
+        },
+        shutdown() {}
+    };
+    handler._test.setClients({ dynamodbClient: fake.client, apnProviderInstance: fakeApn });
+
+    // L3 fast charger (2 min)
+    const resL3 = await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: VALID_TOKEN, activityType: 'charging', intervalMinutes: 2 })
+    });
+    assert.equal(resL3.statusCode, 200);
+    assert.equal(fake.store.get(VALID_TOKEN).intervalMinutes, 2);
+
+    // L1 slow charger (15 min)
+    const resL1 = await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: VALID_TOKEN_2, activityType: 'charging', intervalMinutes: 15 })
+    });
+    assert.equal(resL1.statusCode, 200);
+    assert.equal(fake.store.get(VALID_TOKEN_2).intervalMinutes, 15);
+
+    // Clamp below min (0 -> 2) and above max (999 -> 30), and ignore on debug (always 1)
+    const token3 = 'c'.repeat(64);
+    await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: token3, activityType: 'charging', intervalMinutes: 0 })
+    });
+    assert.equal(fake.store.get(token3).intervalMinutes, 2);
+
+    await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: token3, activityType: 'charging', intervalMinutes: 999 })
+    });
+    assert.equal(fake.store.get(token3).intervalMinutes, 30);
+
+    await handler.registerWakeUp({
+        body: JSON.stringify({ pushToken: token3, activityType: 'debug', intervalMinutes: 15 })
+    });
+    assert.equal(fake.store.get(token3).intervalMinutes, 1);
+
+    // Simulate 3 minutes elapsed: L3 (2m) and debug (1m) should fire; L1 (15m) should be skipped
+    const threeMinAgo = Date.now() - 3 * 60 * 1000;
+    for (const row of fake.store.values()) {
+        row.lastPushTime = threeMinAgo;
+        row.startTime = threeMinAgo;
+    }
+
+    const beforeSec = Math.floor(Date.now() / 1000);
+    const wakeRes = await handler.sendWakeUps();
+    assert.equal(wakeRes.statusCode, 200);
+
+    const sentTokens = sent.map((s) => s.token).sort();
+    assert.deepEqual(sentTokens, [VALID_TOKEN, token3].sort());
+
+    const l3Push = sent.find((s) => s.token === VALID_TOKEN);
+    assert.ok(l3Push.expiry >= beforeSec + 120 && l3Push.expiry <= beforeSec + 125);
+});
