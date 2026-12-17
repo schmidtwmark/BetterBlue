@@ -64,6 +64,13 @@ func createAPIClient(configuration: APIClientFactoryConfiguration) throws -> any
         return CachedAPIClient(underlyingClient: underlyingClient)
     }
 
+    // Route real accounts through the user's self-hosted BetterBlueServer when paired.
+    if SelfHostedConfig.isConfigured {
+        BBLogger.info(.api, "APIClientFactory: Creating SelfHosted API client for \(effectiveBrand.displayName) (\(configuration.apiConfiguration.region.rawValue))")
+        let underlyingClient = SelfHostedAPIClient(configuration: configuration.apiConfiguration)
+        return CachedAPIClient(underlyingClient: underlyingClient)
+    }
+
     // Use BetterBlueKit factory for real API clients
     BBLogger.info(.api, "APIClientFactory: Creating \(effectiveBrand.displayName) API client for \(configuration.apiConfiguration.region.rawValue)")
 

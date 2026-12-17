@@ -15,6 +15,7 @@ import UserNotifications
 extension Notification.Name {
     static let fakeAccountConfigurationChanged = Notification.Name("FakeAccountConfigurationChanged")
     static let selectVehicle = Notification.Name("SelectVehicle")
+    static let openSelfHostedPairing = Notification.Name("OpenSelfHostedPairing")
 }
 
 @main
@@ -98,6 +99,16 @@ struct BetterBlueApp: App {
                 name: .selectVehicle,
                 object: vin,
             )
+        } else if url.host == "pair",
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            let serverURL = components.queryItems?.first(where: { $0.name == "url" })?.value ?? ""
+            let token = components.queryItems?.first(where: { $0.name == "token" })?.value ?? ""
+            if !serverURL.isEmpty || !token.isEmpty {
+                NotificationCenter.default.post(
+                    name: .openSelfHostedPairing,
+                    object: SelfHostedPairingPayload(serverURL: serverURL, token: token)
+                )
+            }
         }
     }
 }

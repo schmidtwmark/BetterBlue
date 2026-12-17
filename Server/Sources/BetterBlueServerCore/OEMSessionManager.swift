@@ -365,17 +365,32 @@ public actor OEMSessionManager {
     private func performLogin(record: StoredAccountRecord) async throws -> (AuthToken, String?) {
         let provider = self.clientProvider
         let storeRef = self.store
-        return try await Task { @MainActor in
-            var config = Self.makeClientConfig(for: record, store: storeRef)
-            var finalDeviceId = config.deviceId
-            let client = try provider.makeClient(configuration: config)
-            if config.deviceId == nil, let registered = try await client.registerDevice(), !registered.isEmpty {
-                finalDeviceId = registered
-                config = config.with(deviceId: registered)
+        var workingRecord = record
+
+        // Register and persist deviceId BEFORE attempting login() so that if
+        // login() throws .requiresMFA (Kia USA / Genesis Canada), subsequent
+        // sendMFACode / verifyMFACode / completeMFALogin calls present the
+        // exact same deviceId/clientUUID header.
+        if workingRecord.credentials.deviceId == nil {
+            let initialSnapshot = workingRecord
+            let registeredDeviceId: String? = try await Task { @MainActor in
+                let config = Self.makeClientConfig(for: initialSnapshot, store: storeRef)
+                let client = try provider.makeClient(configuration: config)
+                return try await client.registerDevice()
+            }.value
+            if let registeredDeviceId, !registeredDeviceId.isEmpty {
+                workingRecord.credentials.deviceId = registeredDeviceId
+                try await store.upsertAccount(workingRecord)
             }
-            let authToken = try await client.login()
-            return (authToken, finalDeviceId)
+        }
+
+        let snapshot = workingRecord
+        let authToken = try await Task { @MainActor in
+            let config = Self.makeClientConfig(for: snapshot, store: storeRef)
+            let client = try provider.makeClient(configuration: config)
+            return try await client.login()
         }.value
+        return (authToken, workingRecord.credentials.deviceId)
     }
 
     private func persistCredentials(for record: StoredAccountRecord, now: Date) async throws {

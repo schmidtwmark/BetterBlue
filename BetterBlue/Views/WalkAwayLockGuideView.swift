@@ -41,7 +41,22 @@ struct WalkAwayLockGuideView: View {
                 .padding(.vertical, 4)
             }
 
-            if let url = walkAwayShortcutURL {
+            if SelfHostedConfig.isConfigured {
+                Section {
+                    numberedStep(1, "In **Shortcuts**, open the **Automation** tab and tap **+**.")
+                    numberedStep(2, "Choose **CarPlay**, select **Disconnects**, and pick **Run Immediately**.")
+                    numberedStep(
+                        3,
+                        "Add BetterBlue's **Schedule Delayed Lock** action, choose your car, and set the delay (default **120 seconds**)."
+                    )
+                } header: {
+                    Text("Self-Hosted Server Mode (1-Step Setup)")
+                } footer: {
+                    Text(
+                        "Returns in under a second with no Shortcuts wait timeout. Your server checks that the car is unlocked and all doors/trunk/hood are closed before locking — and you can cancel anytime from Settings or the \"Cancel Pending Lock\" Shortcut."
+                    )
+                }
+            } else if let url = walkAwayShortcutURL {
                 Section {
                     Link(destination: url) {
                         Label("Get the Walk-Away Lock Shortcut", systemImage: "square.and.arrow.down")

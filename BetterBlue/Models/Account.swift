@@ -307,6 +307,16 @@ extension BBAccount {
         try await initialize(modelContext: modelContext)
     }
 
+    /// Drops the in-memory API client and cached token without touching
+    /// stored credentials or deviceId (used when switching between Direct
+    /// and Self-Hosted Server modes).
+    @MainActor
+    func invalidateCachedClient() {
+        api = nil
+        authToken = nil
+        pendingMFAError = nil
+    }
+
     @MainActor
     func sendMFA(otpKey: String, xid: String, method: MFAMethod = .sms) async throws {
         BBLogger.info(.mfa, "BBAccount: sendMFA requested")

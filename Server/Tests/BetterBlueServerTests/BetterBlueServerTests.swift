@@ -382,12 +382,15 @@ struct BetterBlueServerTests {
             }
 
             // Login triggers 428 requiresMFA with intact APIError metadata
+            // AND persists the registered deviceId before throwing so follow-up MFA calls match.
             try await client.execute(uri: "/v1/accounts/\(harness.accountId.uuidString)/login", method: .post, headers: authHeaders) { res in
                 #expect(res.status == .preconditionRequired)
                 let err = try isoDecoder.decode(ServerAPIErrorResponse.self, from: Data(res.body.readableBytesView))
                 #expect(err.apiError?.errorType == .requiresMFA)
                 #expect(err.apiError?.userInfo?["xid"] == "xid-123")
             }
+            let storedBeforeMFA = try await harness.store.getAccount(id: harness.accountId)
+            #expect(storedBeforeMFA?.credentials.deviceId == "stub-device-id")
 
             // MFA send -> verify -> complete
             let sendBody = try isoEncoder.encode(MFASendRequest(xid: "xid-123", otpKey: "otp-456", method: "email"))

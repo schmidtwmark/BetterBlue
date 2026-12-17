@@ -21,6 +21,7 @@ struct MainView: View {
     ) private var displayedVehicles: [BBVehicle]
 
     @State private var showingSettings = false
+    @State private var pendingSelfHostedPairing: SelfHostedPairingPayload?
     /// Hoisted from `EmptyAccountsView` so the "Add Account" sheet
     /// survives brief scenePhase flips (Password autofill, screenshot
     /// capture, etc.) that unmount the empty-state view via the
@@ -465,6 +466,21 @@ struct MainView: View {
                                 Button("Done") { showingTroubleshooting = false }
                             }
                         }
+                }
+            }
+            .sheet(item: $pendingSelfHostedPairing) { payload in
+                NavigationStack {
+                    SelfHostedServerView(prefillURL: payload.serverURL, prefillToken: payload.token)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("Done") { pendingSelfHostedPairing = nil }
+                            }
+                        }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .openSelfHostedPairing)) { notification in
+                if let payload = notification.object as? SelfHostedPairingPayload {
+                    pendingSelfHostedPairing = payload
                 }
             }
             // MFA verify sheet attached at this layer (alongside the

@@ -139,6 +139,24 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        SelfHostedServerView()
+                    } label: {
+                        HStack {
+                            Label("Self-Hosted Server", systemImage: "server.rack")
+                            Spacer()
+                            Text(SelfHostedConfig.isConfigured ? "Connected" : "Off")
+                                .font(.caption)
+                                .foregroundStyle(SelfHostedConfig.isConfigured ? .green : .secondary)
+                        }
+                    }
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text("Optional: connect to your own BetterBlueServer for priority-10 encrypted Live Activities and server-side Walk-Away Lock.")
+                }
+
+                Section {
                     Picker("Refresh Interval", selection: $appSettings.widgetRefreshInterval) {
                         ForEach(WidgetRefreshInterval.allCases, id: \.rawValue) { interval in
                             Text(interval.displayName).tag(interval)

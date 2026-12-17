@@ -35,6 +35,8 @@ final class LiveActivityManager {
     private var lastBackendRegistrationDate: Date?
     private var lastRegisteredIntervalMinutes: Int?
     private var isObservingPushToStartTokens = false
+    private var selfHostedTokenTasks: [String: Task<Void, Never>] = [:]
+    private var registeredSelfHostedTokens: [String: String] = [:]
     private var commandPollTasksByVIN: [String: Task<Void, Never>] = [:]
 
     /// Minimum interval between idempotent foreground re-registrations for an
@@ -854,19 +856,32 @@ final class LiveActivityManager {
                 chargingColorName: vehicle.chargingColorName
             )
             do {
-                _ = try Activity.request(
+                let useSelfHosted = SelfHostedConfig.isConfigured
+                let activity = try Activity.request(
                     attributes: attributes,
                     content: ActivityContent(state: contentState, staleDate: Self.staleDate(for: status)),
-                    pushType: nil // Updates come from the app itself, woken by the backend
+                    pushType: useSelfHosted ? .token : nil
                 )
-                // Register with backend for wakeup pushes with the activity type
-                let desiredInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: type)
-                Task {
-                    await registerWithBackend(
+                if useSelfHosted {
+                    observeSelfHostedPushToken(
+                        for: activity,
+                        vin: vehicle.vin,
                         activityType: type,
-                        intervalMinutes: desiredInterval,
-                        startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
+                        vehicleName: vehicle.displayName,
+                        chargingColorName: vehicle.chargingColorName,
+                        climatePresetName: climatePresetName,
+                        climatePresetIcon: climatePresetIcon
                     )
+                } else {
+                    // Register with backend for wakeup pushes with the activity type
+                    let desiredInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: type)
+                    Task {
+                        await registerWithBackend(
+                            activityType: type,
+                            intervalMinutes: desiredInterval,
+                            startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
+                        )
+                    }
                 }
             } catch {
                 AppLogger.liveActivity.error("Error requesting activity: \(error)")
@@ -893,6 +908,11 @@ final class LiveActivityManager {
         intervalMinutes: Int? = nil,
         startAt: Date? = nil
     ) async {
+        // In Self-Hosted Mode, the user's BetterBlueServer pushes priority-10
+        // E2EE Live Activity updates directly via ActivityKit push tokens, so
+        // skip silent /wakeup registration on BetterBlue's shared relay.
+        guard !SelfHostedConfig.isConfigured else { return }
+
         guard let deviceToken = deviceToken else {
             AppLogger.liveActivity.warning("No device token available for backend registration")
             return
@@ -972,8 +992,14 @@ final class LiveActivityManager {
 
         nonisolated(unsafe) let activity = existingActivity
         let endedId = activity.id
+        selfHostedTokenTasks.removeValue(forKey: endedId)?.cancel()
+        let selfHostedToken = registeredSelfHostedTokens.removeValue(forKey: endedId)
         Task { @MainActor in
             await activity.end(nil, dismissalPolicy: .immediate)
+
+            if let selfHostedToken, SelfHostedConfig.isConfigured {
+                try? await SelfHostedClient.unregisterLiveActivityToken(selfHostedToken)
+            }
 
             let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
                 $0.id != endedId && Self.isLive($0)
@@ -1006,10 +1032,95 @@ final class LiveActivityManager {
                 pushToStartToken = token
                 UserDefaults.standard.set(token, forKey: Self.pushToStartTokenKey)
                 AppLogger.liveActivity.info("Push-to-start token: \(token.prefix(12), privacy: .public)...")
+                if SelfHostedConfig.isConfigured {
+                    try? await SelfHostedClient.registerLiveActivityTokens(
+                        SelfHostedLiveActivityTokenRequest(
+                            vin: "",
+                            activityType: "charging",
+                            pushToken: nil,
+                            pushToStartToken: token,
+                            vehicleName: nil,
+                            chargingColorName: nil,
+                            climatePresetName: nil,
+                            climatePresetIcon: nil
+                        )
+                    )
+                }
             }
         }
         #endif
     }
+
+    /// Called when the user pairs or unpairs a self-hosted `BetterBlueServer`.
+    /// Disables standard `/wakeup` + `/nightly` registrations while paired and
+    /// forwards the device's push-to-start token to the user's server.
+    func handleSelfHostedModeChanged() async {
+        if SelfHostedConfig.isConfigured {
+            await unregisterFromBackend()
+            await syncNightlyCheck()
+            if let token = pushToStartToken {
+                try? await SelfHostedClient.registerLiveActivityTokens(
+                    SelfHostedLiveActivityTokenRequest(
+                        vin: "",
+                        activityType: "charging",
+                        pushToken: nil,
+                        pushToStartToken: token,
+                        vehicleName: nil,
+                        chargingColorName: nil,
+                        climatePresetName: nil,
+                        climatePresetIcon: nil
+                    )
+                )
+            }
+        } else {
+            for (_, task) in selfHostedTokenTasks {
+                task.cancel()
+            }
+            selfHostedTokenTasks.removeAll()
+            registeredSelfHostedTokens.removeAll()
+            await syncNightlyCheck()
+        }
+    }
+
+    #if canImport(ActivityKit)
+    private func observeSelfHostedPushToken(
+        for activity: Activity<VehicleActivityAttributes>,
+        vin: String,
+        activityType: LiveActivityType,
+        vehicleName: String,
+        chargingColorName: String?,
+        climatePresetName: String?,
+        climatePresetIcon: String?
+    ) {
+        let activityId = activity.id
+        selfHostedTokenTasks[activityId]?.cancel()
+        nonisolated(unsafe) let observedActivity = activity
+        selfHostedTokenTasks[activityId] = Task { @MainActor [weak self] in
+            for await tokenData in observedActivity.pushTokenUpdates {
+                guard !Task.isCancelled, SelfHostedConfig.isConfigured else { break }
+                let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+                self?.registeredSelfHostedTokens[activityId] = hex
+                do {
+                    try await SelfHostedClient.registerLiveActivityTokens(
+                        SelfHostedLiveActivityTokenRequest(
+                            vin: vin,
+                            activityType: activityType.rawValue,
+                            pushToken: hex,
+                            pushToStartToken: self?.pushToStartToken,
+                            vehicleName: vehicleName,
+                            chargingColorName: chargingColorName,
+                            climatePresetName: climatePresetName,
+                            climatePresetIcon: climatePresetIcon
+                        )
+                    )
+                    AppLogger.liveActivity.info("Registered E2EE Live Activity token with self-hosted server for \(vin.prefix(8), privacy: .public)")
+                } catch {
+                    AppLogger.liveActivity.error("Failed registering Live Activity token with self-hosted server: \(error)")
+                }
+            }
+        }
+    }
+    #endif
 
     #if canImport(ActivityKit)
     /// A stand-in status for a card the backend starts: no VIN, no
@@ -1165,7 +1276,7 @@ final class LiveActivityManager {
             .flatMap { try? JSONDecoder().decode(NightlyRegistration.self, from: $0) }
         let settings = AppSettings.shared
 
-        guard settings.liveActivitiesEnabled, settings.nightlyChargeCheckEnabled else {
+        guard !SelfHostedConfig.isConfigured, settings.liveActivitiesEnabled, settings.nightlyChargeCheckEnabled else {
             guard lastSent != nil else { return }
             do {
                 let statusCode = try await postToBackend("nightly/unregister", body: ["pushToken": deviceToken])
