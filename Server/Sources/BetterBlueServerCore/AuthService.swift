@@ -74,11 +74,7 @@ public actor AuthService {
         initialBootstrapTokenForBanner
     }
 
-    /// Returns the shared 256-bit Live Activity E2EE symmetric key.
-    public func liveActivityKey() throws -> SymmetricKey {
-        try LiveActivityCipher.parseKey(base64: liveActivityKeyBase64)
-    }
-
+    /// Returns the shared 256-bit Live Activity E2EE symmetric key encoded as base64.
     public func liveActivityKeyString() -> String {
         liveActivityKeyBase64
     }

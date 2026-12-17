@@ -249,7 +249,8 @@ public actor LiveActivityEngine {
         dismissalDate: Date? = nil,
         alert: LiveActivityAlert? = nil
     ) async throws -> PushRelayResult {
-        let key = try await auth.liveActivityKey()
+        let keyBase64 = await auth.liveActivityKeyString()
+        let key = try LiveActivityCipher.parseKey(base64: keyBase64)
         let ciphertext = try LiveActivityCipher.encryptJSON(payload, key: key)
         let contentState: JSONValue = .object(["encryptedPayload": .string(ciphertext)])
         let request = LiveActivityPushRequest(
