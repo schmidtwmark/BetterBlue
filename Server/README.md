@@ -1,46 +1,70 @@
-# BetterBlue Server Suite (Swift)
+# BetterBlue Server Suite (Swift 6)
 
-Swift 6 server package for BetterBlue containing composable services:
+Composable Swift 6 server package containing both BetterBlue backend services:
 
-- **`BetterBluePushRelay`** (Milestone 1 — ready now): Always-on APNs push relay designed for Railway (or self-hosted Docker Compose with your own Apple Developer `.p8` key). Replaces the legacy AWS Serverless `LiveActivityBackend` and adds the stateless E2EE `/liveactivity/push` relay endpoint.
-- **`BetterBlueServer`** (Milestone 3 — upcoming): Full self-hosted proxy and automation server importing `BetterBlueKit` directly.
+1. **`BetterBluePushRelay`** — Zero-data APNs HTTP/2 push relay (`Dockerfile.relay`, `railway.relay.json`).
+   - Serves standard BetterBlue silent wakeups (`/wakeup`, `/nightly`) and stateless priority-10 E2EE Live Activity pushes (`/liveactivity/push`).
+2. **`BetterBlueServer`** — Self-hosted vehicle proxy & automation server (`Dockerfile.server`, `docker-compose.yml`, `railway.server.json`, `fly.server.toml`).
+   - Imports `BetterBlueKit` directly (one OEM API implementation across iOS, watchOS, macOS, Widgets, and Linux).
+   - Owns automaker sessions cleanly (zero multi-device login conflicts), encrypts credentials at rest in SQLite with AES-256-GCM, drives priority-10 end-to-end encrypted Live Activities through `BetterBluePushRelay`, and runs server-side **Walk-Away Lock** delayed commands.
 
-## Local Development & Tests
+---
+
+## Composable Deployment Modes
+
+### 1. Docker Compose — App Store / TestFlight Users (Default)
+
+Runs `betterblue-server` alone and sends AES-256-GCM encrypted Live Activity payloads through BetterBlue's shared Railway push relay:
+
+```bash
+docker compose -f Server/docker-compose.yml up -d
+docker logs betterblue-server
+```
+
+On first boot, `betterblue-server` prints a one-time `bb_pair_...` bootstrap pairing token. Enter your server URL + token in BetterBlue (**Settings → Self-Hosted Server**). As soon as your first device pairs, the bootstrap token is invalidated and subsequent devices pair using 5-minute single-use invite codes generated from an already-paired device.
+
+**Private access with Tailscale Serve (recommended for home servers):**
+
+```bash
+tailscale serve --bg http://127.0.0.1:8080
+```
+
+Set `PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net` in `docker-compose.yml` to emit `betterblue://pair` URIs automatically.
+
+### 2. Docker Compose — 100% Self-Contained Stack (`--profile own-apns`)
+
+For users compiling BetterBlue with their own Apple Developer Team ID & APNs `.p8` key, run **both** containers together with zero external push relay dependency:
+
+```bash
+PUSH_RELAY_URL=http://push-relay:8080 \
+APNS_KEY_ID=YOUR_KEY_ID \
+APNS_TEAM_ID=YOUR_TEAM_ID \
+APNS_BUNDLE_ID=com.yourname.BetterBlue \
+APNS_KEY="$(cat AuthKey.p8)" \
+docker compose -f Server/docker-compose.yml --profile own-apns up -d
+```
+
+### 3. Railway (1-Click Public Host)
+
+- Point a Railway service at this repository with `RAILWAY_CONFIG_FILE=Server/railway.server.json` (or `RAILWAY_DOCKERFILE_PATH=Server/Dockerfile.server`).
+- Attach a persistent volume mounted at `/data` and set `RAILWAY_RUN_UID=0` so the entrypoint can chown `/data` before dropping to the unprivileged `betterblue` user.
+- Optionally set `BETTERBLUE_BOOTSTRAP_TOKEN` (e.g. `${{secret(32)}}`) and `PUBLIC_URL=https://${{RAILWAY_PUBLIC_DOMAIN}}`.
+- Every endpoint except `GET /v1/health` and rate-limited `POST /v1/pair` requires a revocable per-device Bearer token.
+
+### 4. Fly.io
+
+```bash
+fly launch --config Server/fly.server.toml --no-deploy
+fly volumes create betterblue_data --size 1
+fly deploy --config Server/fly.server.toml
+fly logs
+```
+
+---
+
+## Development & Tests
 
 ```bash
 cd Server
 swift test
 ```
-
-## Deploying `BetterBluePushRelay` to Railway
-
-1. Create a new Railway service connected to this GitHub repository and point its config file to `Server/railway.relay.json` (root directory: repository root `.`).
-2. Attach a Railway **Volume** mounted at `/data` (stores `relay.sqlite` for active wakeup & nightly registrations).
-3. Configure environment variables (repeat in separate `dev` and `prod` Railway environments):
-
-| Variable | Required | Description |
-|---|---|---|
-| `APNS_KEY` | Yes | Contents of your Apple `.p8` APNs key (multiline PEM, `\n`-escaped single line, or base64-encoded PEM) |
-| `APNS_KEY_ID` | Yes | 10-char APNs Key ID (default: `LRNJLUAH2P`) |
-| `APNS_TEAM_ID` | Yes | Apple Developer Team ID (default: `C2UW47HS8X`) |
-| `APNS_BUNDLE_ID` | Yes | App bundle ID (default: `com.markschmidt.BetterBlue`) |
-| `APNS_ENVIRONMENT` | Yes | `development` (Debug builds) or `production` (TestFlight / App Store) |
-| `ADMIN_TOKEN` | Optional | Secret Bearer token enabling `GET /admin/stats` |
-| `SQLITE_PATH` | Optional | Path to SQLite file (default: `/data/relay.sqlite`) |
-| `TICK_INTERVAL_SECONDS` | Optional | Scheduler tick interval in seconds (default: `60`) |
-
-4. Attach custom domains (recommended, e.g., `push.betterblue.app` for `prod` and `push-dev.betterblue.app` for `dev`) so future hosting changes never require an app update.
-
-## Endpoints
-
-| Method & Path | Purpose |
-|---|---|
-| `GET /health` | Health check (`status`, `environment`, `apnsConfigured`, `uptimeSeconds`) |
-| `GET /admin/stats` | Operational stats (`Authorization: Bearer <ADMIN_TOKEN>`) |
-| `POST /wakeup` | Register device for adaptive wakeup pushes (`intervalMinutes`, `startAt`) |
-| `POST /wakeup/unregister` | Unregister wakeup pushes |
-| `POST /nightly` | Register or update nightly charge check (preserves `ackedNight`) |
-| `POST /nightly/unregister` | Remove nightly charge check |
-| `POST /nightly/ack` | Acknowledge nightly check outcome for tonight |
-| `POST /liveactivity/start` | Push-to-start Live Activity relay (legacy / standard mode) |
-| `POST /liveactivity/push` | Stateless E2EE Live Activity relay (`start` / `update` / `end`, `priority: 10`, stores nothing) |

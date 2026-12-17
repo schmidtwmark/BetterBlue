@@ -1,0 +1,46 @@
+# Multi-stage Linux build for BetterBlueServer (self-hosted proxy, E2EE Live Activities & Walk-Away Lock)
+FROM swift:noble AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libsqlite3-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# Copy local BetterBlueKit package and Server manifest/sources
+COPY BetterBlueKit ./BetterBlueKit
+COPY Server/Package.swift Server/Package.resolved* ./Server/
+COPY Server/Sources ./Server/Sources
+COPY Server/Tests ./Server/Tests
+
+WORKDIR /build/Server
+RUN swift build --build-system native -c release --product BetterBlueServer --static-swift-stdlib
+
+FROM ubuntu:24.04 AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libsqlite3-0 \
+    libcurl4 \
+    libxml2 \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --user-group --create-home --system --skel /dev/null --home-dir /app betterblue
+WORKDIR /app
+RUN mkdir -p /data && chown betterblue:betterblue /data
+
+COPY --from=builder --chown=betterblue:betterblue /build/Server/.build/release/BetterBlueServer /app/BetterBlueServer
+
+ENV HOST=0.0.0.0
+ENV PORT=8080
+ENV SQLITE_PATH=/data/server.sqlite
+ENV PUSH_RELAY_URL=https://betterblue-push-relay-production.up.railway.app
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/${PORT:-8080} && printf 'GET /v1/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+
+# Ensure mounted volumes are writable by the unprivileged `betterblue` user before dropping privileges.
+ENTRYPOINT ["/bin/sh", "-c", "mkdir -p /data && chown -R betterblue:betterblue /data && exec setpriv --reuid=betterblue --regid=betterblue --clear-groups /app/BetterBlueServer"]

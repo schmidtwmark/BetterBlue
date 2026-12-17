@@ -1,0 +1,70 @@
+# Composable BetterBlue Self-Hosted Stack
+#
+# Mode 1 — App Store / TestFlight users (default, recommended):
+#   Runs `betterblue-server` only and relays AES-256-GCM end-to-end encrypted
+#   Live Activity updates through BetterBlue's shared Push Relay.
+#
+#     docker compose -f Server/docker-compose.yml up -d
+#
+# Mode 2 — 100% self-contained stack (users building BetterBlue with their own
+#   Apple Developer Team ID & APNs .p8 key):
+#   Runs BOTH `betterblue-server` and `push-relay` on a private Docker network.
+#
+#     PUSH_RELAY_URL=http://push-relay:8080 \
+#     APNS_KEY_ID=YOUR_KEY_ID \
+#     APNS_TEAM_ID=YOUR_TEAM_ID \
+#     APNS_BUNDLE_ID=com.yourname.BetterBlue \
+#     APNS_KEY="$(cat AuthKey.p8)" \
+#     docker compose -f Server/docker-compose.yml --profile own-apns up -d
+
+services:
+  betterblue-server:
+    build:
+      context: ..
+      dockerfile: Server/Dockerfile.server
+    container_name: betterblue-server
+    restart: unless-stopped
+    ports:
+      - "${BETTERBLUE_PORT:-8080}:8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      SQLITE_PATH: "/data/server.sqlite"
+      # Defaults to BetterBlue's shared E2EE push relay; override to
+      # http://push-relay:8080 when running with `--profile own-apns`.
+      PUSH_RELAY_URL: "${PUSH_RELAY_URL:-https://betterblue-push-relay-production.up.railway.app}"
+      # Optional: set PUBLIC_URL (e.g. https://betterblue.tailnet.ts.net) to emit
+      # betterblue://pair QR URIs in logs and invite responses.
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      # Optional: supply explicit secrets instead of auto-generating on first boot.
+      BETTERBLUE_BOOTSTRAP_TOKEN: "${BETTERBLUE_BOOTSTRAP_TOKEN:-}"
+      BETTERBLUE_MASTER_KEY: "${BETTERBLUE_MASTER_KEY:-}"
+      BETTERBLUE_LIVE_ACTIVITY_KEY: "${BETTERBLUE_LIVE_ACTIVITY_KEY:-}"
+    volumes:
+      - betterblue_server_data:/data
+
+  push-relay:
+    profiles: ["own-apns"]
+    build:
+      context: ..
+      dockerfile: Server/Dockerfile.relay
+    container_name: betterblue-push-relay
+    restart: unless-stopped
+    expose:
+      - "8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      SQLITE_PATH: "/data/relay.sqlite"
+      APNS_ENVIRONMENT: "${APNS_ENVIRONMENT:-production}"
+      APNS_KEY_ID: "${APNS_KEY_ID:-}"
+      APNS_TEAM_ID: "${APNS_TEAM_ID:-}"
+      APNS_BUNDLE_ID: "${APNS_BUNDLE_ID:-com.markschmidt.BetterBlue}"
+      APNS_KEY: "${APNS_KEY:-}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+    volumes:
+      - betterblue_relay_data:/data
+
+volumes:
+  betterblue_server_data:
+  betterblue_relay_data:

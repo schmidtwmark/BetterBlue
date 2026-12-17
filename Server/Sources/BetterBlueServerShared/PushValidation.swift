@@ -55,6 +55,11 @@ public actor SlidingWindowRateLimiter {
 
     /// Records an attempt for `key` and returns `true` if allowed, `false` if rate-limited.
     public func allow(key: String, now: Date = Date()) -> Bool {
+        isAllowed(key: key, now: now, record: true)
+    }
+
+    /// Checks whether `key` is currently below the rate limit, optionally recording a hit.
+    public func isAllowed(key: String, now: Date = Date(), record: Bool) -> Bool {
         let cutoff = now.addingTimeInterval(-windowSeconds)
         if now.timeIntervalSince(lastPrune) >= windowSeconds {
             prune(before: cutoff)
@@ -65,8 +70,10 @@ public actor SlidingWindowRateLimiter {
             hits[key] = timestamps
             return false
         }
-        timestamps.append(now)
-        hits[key] = timestamps
+        if record {
+            timestamps.append(now)
+            hits[key] = timestamps
+        }
         return true
     }
 

@@ -41,6 +41,8 @@ jobs:
           submodules: true
       - name: Install libsqlite3-dev
         run: apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev
-      - name: Run Server tests
+      - name: Build and test Server (PushRelay + BetterBlueServer)
         working-directory: Server
-        run: swift test --build-system native
+        run: |
+          swift build --build-system native
+          swift test --build-system native

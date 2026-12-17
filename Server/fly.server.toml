@@ -1,0 +1,36 @@
+# Fly.io deployment config for self-hosted BetterBlueServer
+# Run from repo root:
+#   fly launch --config Server/fly.server.toml --no-deploy
+#   fly volumes create betterblue_data --size 1
+#   fly secrets set BETTERBLUE_BOOTSTRAP_TOKEN="$(openssl rand -base64 32)"
+#   fly deploy --config Server/fly.server.toml
+
+app = "betterblue-server"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Server/Dockerfile.server"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  SQLITE_PATH = "/data/server.sqlite"
+  PUSH_RELAY_URL = "https://betterblue-push-relay-production.up.railway.app"
+
+[mounts]
+  source = "betterblue_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/v1/health"

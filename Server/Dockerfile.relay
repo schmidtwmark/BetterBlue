@@ -8,12 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# Copy manifest first for better layer caching
+# Copy manifest and local BetterBlueKit package first for better layer caching
+COPY BetterBlueKit ./BetterBlueKit
 COPY Server/Package.swift Server/Package.resolved* ./Server/
-COPY Server/Sources/CSQLite ./Server/Sources/CSQLite
-COPY Server/Sources/BetterBlueServerShared ./Server/Sources/BetterBlueServerShared
-COPY Server/Sources/BetterBluePushRelayCore ./Server/Sources/BetterBluePushRelayCore
-COPY Server/Sources/BetterBluePushRelay ./Server/Sources/BetterBluePushRelay
+COPY Server/Sources ./Server/Sources
 COPY Server/Tests ./Server/Tests
 
 WORKDIR /build/Server
