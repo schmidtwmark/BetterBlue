@@ -16,9 +16,9 @@ import UIKit
 import WidgetKit
 
 #if DEBUG
-private let liveActivityBackendURL = "https://phgu023o97.execute-api.us-east-1.amazonaws.com/dev"
+private let liveActivityBackendURL = "https://betterblue-push-relay-development.up.railway.app"
 #else
-private let liveActivityBackendURL = "https://6rx06wxs8f.execute-api.us-east-1.amazonaws.com/prod"
+private let liveActivityBackendURL = "https://betterblue-push-relay-production.up.railway.app"
 #endif
 
 @MainActor
