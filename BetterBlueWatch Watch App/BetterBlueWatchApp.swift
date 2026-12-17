@@ -24,7 +24,10 @@ struct BetterBlueWatchApp: App {
     let containerResult: ContainerResult = {
         // Spin up the CloudKit sync monitor synchronously BEFORE creating the
         // container so we catch the initial `setup` events.
-        MainActor.assumeIsolated { _ = CloudKitSyncMonitor.shared }
+        MainActor.assumeIsolated {
+            _ = CloudKitSyncMonitor.shared
+            WatchPairingSync.shared.activate()
+        }
 
         do {
             let container = try createSharedModelContainer()

@@ -15,6 +15,8 @@ struct WatchVehicleSettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var appSettings = AppSettings.shared
     @State private var showingDiagnostics = false
+    @State private var selfHostedConnected = SelfHostedConfig.isConfigured
+    @State private var selfHostedURL = SelfHostedConfig.serverURL
 
     // Get the latest vehicle from the query
     @Query private var allVehicles: [BBVehicle]
@@ -93,6 +95,25 @@ struct WatchVehicleSettingsView: View {
                     }
                 }
 
+                Section("Server") {
+                    HStack {
+                        Text("Mode")
+                        Spacer()
+                        Text(selfHostedConnected ? "Self-Hosted" : "Direct")
+                            .foregroundStyle(selfHostedConnected ? .green : .secondary)
+                    }
+                    if selfHostedConnected, let host = URL(string: selfHostedURL)?.host {
+                        Text(host)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        WatchPairingSync.shared.requestSyncFromPhone()
+                    } label: {
+                        Label("Sync from iPhone", systemImage: "iphone.and.arrow.right.inward")
+                    }
+                }
+
                 Section("Debug") {
                     Button {
                         showingDiagnostics = true
@@ -106,7 +127,11 @@ struct WatchVehicleSettingsView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .navigationTitle("Settings")
+            .onReceive(NotificationCenter.default.publisher(for: .selfHostedConfigChanged)) { _ in
+            selfHostedConnected = SelfHostedConfig.isConfigured
+            selfHostedURL = SelfHostedConfig.serverURL
+        }
+        .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

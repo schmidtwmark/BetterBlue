@@ -123,6 +123,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         UNUserNotificationCenter.current().delegate = self
         SystemDiagnostics.shared.start()
         SyncBackgroundGuard.shared.start()
+        WatchPairingSync.shared.activate()
         // Push-to-start tokens let the backend start a charging card while
         // the app isn't running (the nightly charge check).
         LiveActivityManager.shared.startObservingPushToStartTokens()

@@ -132,6 +132,7 @@
 				Utility/SwiftDataFakeVehicleProvider.swift,
 				Utility/TemperatureDisplay.swift,
 				Utility/VehicleUtility.swift,
+				Utility/WatchPairingSync.swift,
 			);
 			target = ED4A2D752E61356F0071A54A /* BetterBlueWatch Watch App */;
 		};

@@ -185,6 +185,15 @@ struct SelfHostedServerView: View {
                 }
             }
             .disabled(isBusy)
+
+            if WatchPairingSync.shared.isWatchAvailable {
+                Button {
+                    Task { await syncToAppleWatch() }
+                } label: {
+                    Label("Sync Pairing to Apple Watch", systemImage: "applewatch")
+                }
+                .disabled(isBusy)
+            }
         } header: {
             Text("Status")
         } footer: {
@@ -402,8 +411,14 @@ struct SelfHostedServerView: View {
 
             // Pull accounts already configured on the server + push any local accounts up
             try await syncAccountsBidirectionally(serverAccounts: response.accounts)
+            // Automatically mint & deliver a dedicated revocable token to paired Apple Watch
+            let watchNote = await WatchPairingSync.shared.syncToWatch(force: true)
             await refreshServerDashboard()
-            statusMessage = "Paired! Switched BetterBlue to your self-hosted server."
+            if let watchNote {
+                statusMessage = "Paired! \(watchNote)"
+            } else {
+                statusMessage = "Paired! Switched BetterBlue to your self-hosted server."
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -541,7 +556,24 @@ struct SelfHostedServerView: View {
         }
     }
 
+    private func syncToAppleWatch() async {
+        isBusy = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isBusy = false }
+
+        if let message = await WatchPairingSync.shared.syncToWatch(force: true) {
+            await refreshServerDashboard()
+            statusMessage = message
+        } else {
+            errorMessage = "Could not sync to Apple Watch. Make sure BetterBlue is installed on your Watch."
+        }
+    }
+
     private func unpair() async {
+        if let watchId = SelfHostedConfig.pairedWatchDeviceId {
+            try? await SelfHostedClient.revokeDevice(id: watchId)
+        }
         if let myId = SelfHostedConfig.deviceId {
             try? await SelfHostedClient.revokeDevice(id: myId)
         }
@@ -557,6 +589,7 @@ struct SelfHostedServerView: View {
             account.invalidateCachedClient()
         }
         await LiveActivityManager.shared.handleSelfHostedModeChanged()
+        _ = await WatchPairingSync.shared.syncToWatch(force: true)
     }
 
     private func generateQRCode(from string: String) -> UIImage? {

@@ -22,6 +22,8 @@ enum SelfHostedConfig {
         static let serverURL = "SelfHostedServer.serverURL"
         static let deviceId = "SelfHostedServer.deviceId"
         static let serverVersion = "SelfHostedServer.serverVersion"
+        static let pairedWatchDeviceId = "SelfHostedServer.pairedWatchDeviceId"
+        static let pairedWatchServerURL = "SelfHostedServer.pairedWatchServerURL"
     }
 
     private nonisolated static var defaults: UserDefaults {
@@ -46,6 +48,16 @@ enum SelfHostedConfig {
     nonisolated static var serverVersion: String? {
         get { defaults.string(forKey: Keys.serverVersion) }
         set { defaults.set(newValue, forKey: Keys.serverVersion) }
+    }
+
+    nonisolated static var pairedWatchDeviceId: UUID? {
+        get { defaults.string(forKey: Keys.pairedWatchDeviceId).flatMap(UUID.init(uuidString:)) }
+        set { defaults.set(newValue?.uuidString, forKey: Keys.pairedWatchDeviceId) }
+    }
+
+    nonisolated static var pairedWatchServerURL: String? {
+        get { defaults.string(forKey: Keys.pairedWatchServerURL) }
+        set { defaults.set(newValue, forKey: Keys.pairedWatchServerURL) }
     }
 
     nonisolated static var deviceToken: String? {
@@ -83,6 +95,8 @@ enum SelfHostedConfig {
         isEnabled = false
         deviceId = nil
         serverVersion = nil
+        pairedWatchDeviceId = nil
+        pairedWatchServerURL = nil
         SharedKeychain.delete(forKey: .selfHostedDeviceToken)
         LiveActivityCrypto.clearKey()
     }
@@ -385,13 +399,11 @@ enum SelfHostedClient {
         platform: String
     ) async throws -> SelfHostedPairResponse {
         let normalized = SelfHostedConfig.normalizeURL(serverURL)
-        let response: SelfHostedPairResponse = try await request(
-            baseURL: normalized,
-            path: "/v1/pair",
-            method: "POST",
-            bearerToken: nil,
-            body: SelfHostedPairRequest(token: token, deviceName: deviceName, platform: platform),
-            timeout: 15
+        let response = try await pairSecondaryDevice(
+            serverURL: normalized,
+            token: token,
+            deviceName: deviceName,
+            platform: platform
         )
         try SelfHostedConfig.savePairing(
             serverURL: normalized,
@@ -401,6 +413,26 @@ enum SelfHostedClient {
             serverVersion: response.serverVersion
         )
         return response
+    }
+
+    /// Redeems a pairing/invite token without modifying the local device's
+    /// stored `SelfHostedConfig` (used by iPhone to mint a dedicated,
+    /// independently revocable Bearer token for its paired Apple Watch).
+    nonisolated static func pairSecondaryDevice(
+        serverURL: String,
+        token: String,
+        deviceName: String,
+        platform: String
+    ) async throws -> SelfHostedPairResponse {
+        let normalized = SelfHostedConfig.normalizeURL(serverURL)
+        return try await request(
+            baseURL: normalized,
+            path: "/v1/pair",
+            method: "POST",
+            bearerToken: nil,
+            body: SelfHostedPairRequest(token: token, deviceName: deviceName, platform: platform),
+            timeout: 15
+        )
     }
 
     // MARK: Devices & Invites
