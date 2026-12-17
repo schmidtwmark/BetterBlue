@@ -8,8 +8,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# Copy manifest and local BetterBlueKit package first for better layer caching
+# Copy manifest and local BetterBlueKit package first for better layer caching.
+# Railway/Fly GitHub builds don't populate git submodules, so fall back to cloning BetterBlueKit.
 COPY BetterBlueKit ./BetterBlueKit
+RUN if [ ! -f /build/BetterBlueKit/Package.swift ]; then \
+      rm -rf /build/BetterBlueKit && \
+      git clone --depth 1 https://github.com/schmidtwmark/BetterBlueKit.git /build/BetterBlueKit; \
+    fi
 COPY Server/Package.swift Server/Package.resolved* ./Server/
 COPY Server/Sources ./Server/Sources
 COPY Server/Tests ./Server/Tests
