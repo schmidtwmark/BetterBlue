@@ -1,14 +1,17 @@
 name: Linux Tests
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
+      - "BetterBlueKit"
       - "BetterBlueKit/**"
       - "Server/**"
       - ".github/workflows/linux-tests.yml"
   pull_request:
     paths:
+      - "BetterBlueKit"
       - "BetterBlueKit/**"
       - "Server/**"
       - ".github/workflows/linux-tests.yml"
