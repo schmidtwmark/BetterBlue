@@ -8,19 +8,22 @@ struct VehicleActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: VehicleActivityAttributes.self) { context in
             // Lock screen/banner UI
-            VehicleActivityContentView(context: context, isLockScreen: true)
+            let state = context.state.resolved()
+            VehicleActivityContentView(context: context, state: state, isLockScreen: true)
         } dynamicIsland: { context in
-            DynamicIsland {
+            let state = context.state.resolved()
+            let charging = ChargingDisplay(state: state, attributes: context.attributes, isStale: context.isStale)
+            return DynamicIsland {
                 // Expanded UI
                 DynamicIslandExpandedRegion(.leading) {
-                    if context.state.activityType == .debug {
+                    if state.activityType == .debug {
                         Image(systemName: "ant")
                             .font(.headline)
                             .fontWeight(.semibold)
                             .foregroundColor(.orange)
                             .padding(.leading, 8)
-                    } else if context.state.activityType == .climate {
-                        Image(systemName: context.state.climatePresetIcon ?? "fan")
+                    } else if state.activityType == .climate {
+                        Image(systemName: state.climatePresetIcon ?? "fan")
                             .font(.headline)
                             .fontWeight(.semibold)
                             .foregroundColor(CustomColor.color(
@@ -28,127 +31,133 @@ struct VehicleActivityWidget: Widget {
                                 default: "blue"
                             ))
                             .padding(.leading, 8)
-                    } else if ChargingDisplay(context: context).phase != .placeholder {
-                        Text(formattedRange(for: context.state.status))
+                    } else if charging.phase != .placeholder {
+                        Text(formattedRange(for: state.status))
                             .font(.headline)
                             .fontWeight(.semibold)
                             .padding(.leading, 8)
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    if context.state.activityType == .debug {
-                        Text("#\(context.state.wakeupCount)")
+                    if state.activityType == .debug {
+                        Text("#\(state.wakeupCount)")
                             .font(.headline)
                             .fontWeight(.semibold)
                             .padding(.trailing, 8)
-                    } else if context.state.activityType == .climate,
-                              context.state.status.climateStatus.temperature.isPlausibleForDisplay {
-                        let temp = context.state.status.climateStatus.temperature
+                    } else if state.activityType == .climate,
+                              state.status.climateStatus.temperature.isPlausibleForDisplay {
+                        let temp = state.status.climateStatus.temperature
                         Text(temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()))
                             .font(.headline)
                             .fontWeight(.semibold)
                             .padding(.trailing, 8)
-                    } else if ChargingDisplay(context: context).phase != .placeholder {
-                        Text("\(batteryPercentage(for: context.state.status))%")
+                    } else if charging.phase != .placeholder {
+                        Text("\(batteryPercentage(for: state.status))%")
                             .font(.headline)
                             .fontWeight(.semibold)
                             .padding(.trailing, 8)
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    DynamicIslandExpandedContentView(context: context)
+                    DynamicIslandExpandedContentView(context: context, state: state)
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                 }
             } compactLeading: {
-                if context.state.activityType == .debug {
+                if state.activityType == .debug {
                     Image(systemName: "ant")
                         .font(.caption2)
                         .fontWeight(.medium)
                         .foregroundColor(.orange)
-                } else if context.state.activityType == .climate {
-                    Image(systemName: context.state.climatePresetIcon ?? "fan")
+                } else if state.activityType == .climate {
+                    Image(systemName: state.climatePresetIcon ?? "fan")
                         .font(.caption2)
                         .fontWeight(.medium)
                         .foregroundColor(CustomColor.color(
                             forName: context.attributes.startClimateColorName,
                             default: "blue"
                         ))
-                } else if ChargingDisplay(context: context).phase == .placeholder {
+                } else if charging.phase == .placeholder {
                     Image(systemName: "bolt.fill")
                         .font(.caption2)
-                        .foregroundColor(chargingColor(context))
-                } else if case .waiting(let start) = ChargingDisplay(context: context).phase {
+                        .foregroundColor(chargingColor(state: state, attributes: context.attributes))
+                } else if case .waiting(let start) = charging.phase {
                     WaitingIslandLabel(start: start)
                         .staleDimmed(context.isStale)
                 } else {
                     CompactIslandText(
-                        text: formattedRange(for: context.state.status),
-                        limitedWidthText: formattedRange(for: context.state.status, includesUnit: false),
+                        text: formattedRange(for: state.status),
+                        limitedWidthText: formattedRange(for: state.status, includesUnit: false),
                         cameraEdge: .trailing
                     )
                     .staleDimmed(context.isStale)
                 }
             } compactTrailing: {
-                if context.state.activityType == .debug {
-                    CompactIslandText(text: "#\(context.state.wakeupCount)", cameraEdge: .leading)
-                } else if context.state.activityType == .climate,
-                          context.state.status.climateStatus.temperature.isPlausibleForDisplay {
-                    let temp = context.state.status.climateStatus.temperature
+                if state.activityType == .debug {
+                    CompactIslandText(text: "#\(state.wakeupCount)", cameraEdge: .leading)
+                } else if state.activityType == .climate,
+                          state.status.climateStatus.temperature.isPlausibleForDisplay {
+                    let temp = state.status.climateStatus.temperature
                     CompactIslandText(
                         text: temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()),
                         cameraEdge: .leading
                     )
-                } else if ChargingDisplay(context: context).phase == .placeholder {
+                } else if charging.phase == .placeholder {
                     CompactIslandText(text: "…", cameraEdge: .leading)
                 } else {
-                    CompactIslandText(text: "\(batteryPercentage(for: context.state.status))%", cameraEdge: .leading)
+                    CompactIslandText(text: "\(batteryPercentage(for: state.status))%", cameraEdge: .leading)
                         .staleDimmed(context.isStale)
                 }
             } minimal: {
-                if context.state.activityType == .debug {
+                if state.activityType == .debug {
                     Image(systemName: "ant")
                         .font(.caption2)
                         .foregroundColor(.orange)
-                } else if context.state.activityType == .climate {
-                    Image(systemName: context.state.climatePresetIcon ?? "fan")
+                } else if state.activityType == .climate {
+                    Image(systemName: state.climatePresetIcon ?? "fan")
                         .font(.caption2)
                         .foregroundColor(CustomColor.color(
                             forName: context.attributes.startClimateColorName,
                             default: "blue"
                         ))
-                } else if ChargingDisplay(context: context).phase == .placeholder {
+                } else if charging.phase == .placeholder {
                     Image(systemName: "bolt.fill")
                         .font(.caption2)
-                        .foregroundColor(chargingColor(context))
-                } else if ChargingDisplay(context: context).isWaiting {
+                        .foregroundColor(chargingColor(state: state, attributes: context.attributes))
+                } else if charging.isWaiting {
                     Image(systemName: "clock")
                         .font(.caption2)
-                        .foregroundColor(chargingColor(context))
+                        .foregroundColor(chargingColor(state: state, attributes: context.attributes))
                         .staleDimmed(context.isStale)
                 } else {
-                    Text("\(batteryPercentage(for: context.state.status))%")
+                    Text("\(batteryPercentage(for: state.status))%")
                         .font(.caption2)
                         .compactIslandText()
                         .staleDimmed(context.isStale)
                 }
             }
-            .widgetURL(URL(string: "betterblue://vehicle/\(vehicleVIN(context))"))
+            .widgetURL(URL(string: "betterblue://vehicle/\(vehicleVIN(state: state, attributes: context.attributes))"))
             .keylineTint(.green)
         }
     }
 
-    func chargingColor(_ context: ActivityViewContext<VehicleActivityAttributes>) -> Color {
+    func chargingColor(
+        state: VehicleActivityAttributes.ContentState,
+        attributes: VehicleActivityAttributes
+    ) -> Color {
         CustomColor.color(
-            forName: context.state.chargingColorName ?? context.attributes.chargingColorName,
+            forName: state.chargingColorName ?? attributes.chargingColorName,
             default: "green"
         )
     }
 
     /// A card started by the backend has no VIN in its attributes; once
-    /// filled in, its status has it.
-    func vehicleVIN(_ context: ActivityViewContext<VehicleActivityAttributes>) -> String {
-        context.attributes.vin.isEmpty ? context.state.status.vin : context.attributes.vin
+    /// filled in (or decrypted), its status has it.
+    func vehicleVIN(
+        state: VehicleActivityAttributes.ContentState,
+        attributes: VehicleActivityAttributes
+    ) -> String {
+        attributes.vin.isEmpty ? state.status.vin : attributes.vin
     }
 
     func formattedRange(for status: VehicleStatus, includesUnit: Bool = true) -> String {
@@ -211,11 +220,14 @@ private struct ChargingDisplay {
     let chargeTimeRemaining: String?
     let barColor: Color
 
-    init(context: ActivityViewContext<VehicleActivityAttributes>) {
-        let state = context.state
+    init(
+        state: VehicleActivityAttributes.ContentState,
+        attributes: VehicleActivityAttributes,
+        isStale: Bool
+    ) {
         let evStatus = state.status.evStatus
         let color = CustomColor.color(
-            forName: state.chargingColorName ?? context.attributes.chargingColorName,
+            forName: state.chargingColorName ?? attributes.chargingColorName,
             default: "green"
         )
 
@@ -230,7 +242,7 @@ private struct ChargingDisplay {
         if let evStatus, evStatus.isWaitingForScheduledCharge {
             let start = evStatus.expectedChargeStart(after: state.status.lastUpdated.addingTimeInterval(-60))
             phase = .waiting(start: start)
-            guard !context.isStale else {
+            guard !isStale else {
                 chargeSpeed = nil
                 chargeTimeRemaining = nil
                 barColor = .gray
@@ -243,7 +255,7 @@ private struct ChargingDisplay {
         }
 
         phase = .charging
-        guard !context.isStale else {
+        guard !isStale else {
             chargeSpeed = nil
             chargeTimeRemaining = nil
             barColor = .gray
@@ -402,9 +414,10 @@ private struct LimitedWidthReader<Content: View>: View {
 /// Content view for Dynamic Island expanded region
 struct DynamicIslandExpandedContentView: View {
     let context: ActivityViewContext<VehicleActivityAttributes>
+    let state: VehicleActivityAttributes.ContentState
 
     private var evStatus: VehicleStatus.EVStatus? {
-        context.state.status.evStatus
+        state.status.evStatus
     }
 
     private var batteryPercentage: Int {
@@ -412,15 +425,15 @@ struct DynamicIslandExpandedContentView: View {
     }
 
     private var charging: ChargingDisplay {
-        ChargingDisplay(context: context)
+        ChargingDisplay(state: state, attributes: context.attributes, isStale: context.isStale)
     }
 
     var body: some View {
         VStack(spacing: 8) {
             // Progress bar for charging
-            if context.state.activityType == .charging, charging.phase == .placeholder {
+            if state.activityType == .charging, charging.phase == .placeholder {
                 PlaceholderChargingLabel(color: charging.barColor, compact: true)
-            } else if context.state.activityType == .charging {
+            } else if state.activityType == .charging {
                 EVChargingProgressView(
                     batteryPercentage: batteryPercentage,
                     isCharging: true,
@@ -433,14 +446,14 @@ struct DynamicIslandExpandedContentView: View {
             }
 
             // Climate status
-            if context.state.activityType == .climate {
+            if state.activityType == .climate {
                 HStack {
-                    if let presetName = context.state.climatePresetName {
+                    if let presetName = state.climatePresetName {
                         Text("\(presetName) Climate Preset Active")
                             .font(.subheadline)
                             .fontWeight(.semibold)
                     } else {
-                        Text(context.state.activityType.message(for: context.state.activityState))
+                        Text(state.activityType.message(for: state.activityState))
                             .font(.subheadline)
                             .fontWeight(.semibold)
                     }
@@ -449,13 +462,13 @@ struct DynamicIslandExpandedContentView: View {
             }
 
             // Debug status
-            if context.state.activityType == .debug {
+            if state.activityType == .debug {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Debug Live Activity")
                             .font(.subheadline)
                             .fontWeight(.semibold)
-                        if let lastWakeup = context.state.lastWakeupTime {
+                        if let lastWakeup = state.lastWakeupTime {
                             Text("Last wakeup: \(lastWakeup, style: .time)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
@@ -477,7 +490,7 @@ struct DynamicIslandExpandedContentView: View {
             // way to the trailing edge (or just inside the stop
             // button when one is present).
             HStack {
-                if context.state.isRefreshing {
+                if state.isRefreshing {
                     ProgressView()
                         .scaleEffect(0.6)
                     Text("Refreshing...")
@@ -485,23 +498,23 @@ struct DynamicIslandExpandedContentView: View {
                         .foregroundColor(.secondary)
                     Spacer()
                 } else {
-                    Text(context.state.vehicleName ?? context.attributes.vehicleName)
+                    Text(state.vehicleName ?? context.attributes.vehicleName)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     Spacer()
-                    UpdatedLabel(date: context.state.status.lastUpdated, isStale: context.isStale)
+                    UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
                 }
 
                 // Stop button (only for climate and debug, not charging)
-                if context.state.activityType != .charging {
-                    let vin = context.attributes.vin.isEmpty ? context.state.status.vin : context.attributes.vin
-                    Button(intent: StopLiveActivityIntent(vin: vin, activityType: context.state.activityType)) {
-                        Image(systemName: context.state.activityType == .climate ? "power" : "stop.fill")
+                if state.activityType != .charging {
+                    let vin = context.attributes.vin.isEmpty ? state.status.vin : context.attributes.vin
+                    Button(intent: StopLiveActivityIntent(vin: vin, activityType: state.activityType)) {
+                        Image(systemName: state.activityType == .climate ? "power" : "stop.fill")
                             .font(.caption2)
                             .foregroundColor(.red)
                     }
                     .buttonStyle(.plain)
-                    .disabled(context.state.isRefreshing)
+                    .disabled(state.isRefreshing)
                     .padding(.leading, 8)
                 }
             }
@@ -684,10 +697,11 @@ struct DynamicIslandExpandedContentView: View {
 
 struct VehicleActivityContentView: View {
     let context: ActivityViewContext<VehicleActivityAttributes>
+    let state: VehicleActivityAttributes.ContentState
     let isLockScreen: Bool
 
     private var evStatus: VehicleStatus.EVStatus? {
-        context.state.status.evStatus
+        state.status.evStatus
     }
 
     private var batteryPercentage: Int {
@@ -695,7 +709,7 @@ struct VehicleActivityContentView: View {
     }
 
     private var charging: ChargingDisplay {
-        ChargingDisplay(context: context)
+        ChargingDisplay(state: state, attributes: context.attributes, isStale: context.isStale)
     }
 
     private var formattedRange: String {
@@ -706,9 +720,9 @@ struct VehicleActivityContentView: View {
     var body: some View {
         VStack(spacing: 12) {
             // Charging activity uses shared EVChargingProgressView (no icon for Live Activity)
-            if context.state.activityType == .charging, isLockScreen, charging.phase == .placeholder {
+            if state.activityType == .charging, isLockScreen, charging.phase == .placeholder {
                 PlaceholderChargingLabel(color: charging.barColor)
-            } else if context.state.activityType == .charging, isLockScreen {
+            } else if state.activityType == .charging, isLockScreen {
                 EVChargingProgressView(
                     formattedRange: formattedRange,
                     batteryPercentage: batteryPercentage,
@@ -721,29 +735,29 @@ struct VehicleActivityContentView: View {
             }
 
             // Climate status (if climate is running)
-            if context.state.activityType == .climate, isLockScreen {
+            if state.activityType == .climate, isLockScreen {
                 HStack(spacing: 12) {
-                    Image(systemName: context.state.climatePresetIcon ?? "fan")
+                    Image(systemName: state.climatePresetIcon ?? "fan")
                         .font(.title2)
                         .foregroundColor(CustomColor.color(
                             forName: context.attributes.startClimateColorName,
                             default: "blue"
                         ))
 
-                    if let presetName = context.state.climatePresetName {
+                    if let presetName = state.climatePresetName {
                         Text("\(presetName) Climate Preset Active")
                             .font(.headline)
                             .fontWeight(.semibold)
                     } else {
-                        Text(context.state.activityType.message(for: context.state.activityState))
+                        Text(state.activityType.message(for: state.activityState))
                             .font(.headline)
                             .fontWeight(.semibold)
                     }
 
                     Spacer()
 
-                    if context.state.status.climateStatus.temperature.isPlausibleForDisplay {
-                        let temp = context.state.status.climateStatus.temperature
+                    if state.status.climateStatus.temperature.isPlausibleForDisplay {
+                        let temp = state.status.climateStatus.temperature
                         Text(temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()))
                             .font(.title3)
                             .fontWeight(.semibold)
@@ -752,7 +766,7 @@ struct VehicleActivityContentView: View {
             }
 
             // Debug status (if debug is running)
-            if context.state.activityType == .debug, isLockScreen {
+            if state.activityType == .debug, isLockScreen {
                 HStack(spacing: 12) {
                     Image(systemName: "ant")
                         .font(.title2)
@@ -762,7 +776,7 @@ struct VehicleActivityContentView: View {
                         Text("Debug Live Activity")
                             .font(.headline)
                             .fontWeight(.semibold)
-                        if let lastWakeup = context.state.lastWakeupTime {
+                        if let lastWakeup = state.lastWakeupTime {
                             Text("Last wakeup: \(lastWakeup, style: .time)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -775,7 +789,7 @@ struct VehicleActivityContentView: View {
 
                     Spacer()
 
-                    Text("#\(context.state.wakeupCount)")
+                    Text("#\(state.wakeupCount)")
                         .font(.title)
                         .fontWeight(.bold)
                         .foregroundColor(.orange)
@@ -787,7 +801,7 @@ struct VehicleActivityContentView: View {
             // content-card footer above so the two layouts read
             // consistently.
             HStack {
-                if context.state.isRefreshing {
+                if state.isRefreshing {
                     ProgressView()
                         .scaleEffect(0.7)
                     Text("Refreshing...")
@@ -795,26 +809,26 @@ struct VehicleActivityContentView: View {
                         .foregroundColor(.secondary)
                     Spacer()
                 } else {
-                    Text(context.state.vehicleName ?? context.attributes.vehicleName)
+                    Text(state.vehicleName ?? context.attributes.vehicleName)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     Spacer()
-                    UpdatedLabel(date: context.state.status.lastUpdated, isStale: context.isStale)
+                    UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
                 }
 
                 // Stop button (only for climate and debug, not charging)
-                if context.state.activityType != .charging {
-                    let vin = context.attributes.vin.isEmpty ? context.state.status.vin : context.attributes.vin
-                    Button(intent: StopLiveActivityIntent(vin: vin, activityType: context.state.activityType)) {
+                if state.activityType != .charging {
+                    let vin = context.attributes.vin.isEmpty ? state.status.vin : context.attributes.vin
+                    Button(intent: StopLiveActivityIntent(vin: vin, activityType: state.activityType)) {
                         HStack(spacing: 4) {
-                            Image(systemName: context.state.activityType == .climate ? "power" : "stop.fill")
+                            Image(systemName: state.activityType == .climate ? "power" : "stop.fill")
                             Text("Stop")
                         }
                         .font(.caption2)
                         .foregroundColor(.red)
                     }
                     .buttonStyle(.plain)
-                    .disabled(context.state.isRefreshing)
+                    .disabled(state.isRefreshing)
                     .padding(.leading, 8)
                 }
             }

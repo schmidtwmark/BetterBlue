@@ -138,6 +138,57 @@ struct PushRelayTests {
         }
     }
 
+    @Test("Encrypted ContentState envelope stays well under APNs 4 KB budget and round-trips ISO-8601 dates")
+    func encryptedContentStateEnvelope() throws {
+        struct MockEVStatus: Codable, Equatable {
+            let charging: Bool
+            let chargeSpeed: Double
+            let targetSocAC: Double?
+        }
+        struct MockVehicleStatus: Codable, Equatable {
+            let vin: String
+            let lastUpdated: Date
+            let syncDate: Date?
+            let evStatus: MockEVStatus
+        }
+        struct MockContentState: Codable, Equatable {
+            let status: MockVehicleStatus
+            let activityType: String
+            let activityState: String
+            let isRefreshing: Bool
+            let wakeupCount: Int
+            let vehicleName: String?
+            let chargingColorName: String?
+        }
+
+        let key = try LiveActivityCipher.parseKey(base64: LiveActivityCipher.generateKeyBase64())
+        let now = Date(timeIntervalSince1970: 1_797_300_000)
+        let original = MockContentState(
+            status: MockVehicleStatus(
+                vin: "KM8KRDDF0PU123456",
+                lastUpdated: now,
+                syncDate: now.addingTimeInterval(-30),
+                evStatus: MockEVStatus(charging: true, chargeSpeed: 11.2, targetSocAC: 80)
+            ),
+            activityType: "charging",
+            activityState: "running",
+            isRefreshing: false,
+            wakeupCount: 3,
+            vehicleName: "My Ioniq 5",
+            chargingColorName: "green"
+        )
+
+        let ciphertext = try LiveActivityCipher.encryptJSON(original, key: key)
+        let envelopeJSON = try JSONEncoder().encode(["encryptedPayload": ciphertext])
+        #expect(envelopeJSON.count < 1024)
+        let envelopeString = String(decoding: envelopeJSON, as: UTF8.self)
+        #expect(!envelopeString.contains("KM8KRDDF0PU123456"))
+        #expect(!envelopeString.contains("My Ioniq 5"))
+
+        let decrypted = try LiveActivityCipher.decryptJSON(MockContentState.self, from: ciphertext, key: key)
+        #expect(decrypted == original)
+    }
+
     @Test("Rejects invalid push tokens and unsupported activity types across endpoints")
     func validationRejectsBadInputs() async throws {
         let store = try SQLiteRelayStore(path: ":memory:")

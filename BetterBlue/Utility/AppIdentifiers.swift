@@ -22,6 +22,11 @@ enum AppIdentifiers {
         fallback: "iCloud.com.markschmidt.BetterBlue"
     )
 
+    nonisolated static let keychainAccessGroup = infoPlistValue(
+        for: "BBKeychainAccessGroup",
+        fallback: "C2UW47HS8X.com.markschmidt.BetterBlue.shared"
+    )
+
     private nonisolated static func infoPlistValue(for key: String, fallback: String) -> String {
         guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
               !value.isEmpty, !value.hasPrefix("$(") else {

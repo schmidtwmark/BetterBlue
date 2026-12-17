@@ -11,5 +11,7 @@
 	<string>$(BB_APP_GROUP)</string>
 	<key>BBICloudContainerIdentifier</key>
 	<string>$(BB_ICLOUD_CONTAINER)</string>
+	<key>BBKeychainAccessGroup</key>
+	<string>$(DEVELOPMENT_TEAM).$(BB_KEYCHAIN_ACCESS_GROUP)</string>
 </dict>
 </plist>

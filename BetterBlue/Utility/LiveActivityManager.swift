@@ -9,6 +9,7 @@
 import ActivityKit
 #endif
 import BetterBlueKit
+import CryptoKit
 import Foundation
 import OSLog
 import SwiftData
@@ -128,7 +129,7 @@ final class LiveActivityManager {
         #if canImport(ActivityKit)
         if let activity = Activity<VehicleActivityAttributes>.activities.first(where: Self.isLive),
            !isRegisteredWithBackend {
-            let state = activity.content.state
+            let state = activity.content.state.resolved()
             let interval = Self.effectiveChargingIntervalMinutes(fallbackStatus: state.status, activityType: state.activityType)
             Task {
                 await registerWithBackend(
@@ -164,7 +165,7 @@ final class LiveActivityManager {
             guard Self.isLive(activity) else { return false }
             if activity.attributes.vin == vin, !vin.isEmpty { return true }
             guard activity.attributes.vin.isEmpty else { return false }
-            if !vin.isEmpty, activity.content.state.status.vin == vin { return true }
+            if !vin.isEmpty, activity.content.state.resolved().status.vin == vin { return true }
             return vehicleId != nil && activity.attributes.vehicleId == vehicleId
         }
     }
@@ -221,7 +222,7 @@ final class LiveActivityManager {
             .filter(Self.isLive)
             .map { activity in
                 (
-                    vin: activity.attributes.vin.isEmpty ? activity.content.state.status.vin : activity.attributes.vin,
+                    vin: activity.attributes.vin.isEmpty ? activity.content.state.resolved().status.vin : activity.attributes.vin,
                     vehicleId: activity.attributes.vehicleId
                 )
             }
@@ -244,8 +245,9 @@ final class LiveActivityManager {
             // scope so the push doesn't extend the SwiftData lock-hold window.
             do {
                 let existingActivity = Self.activity(forVIN: target.vin, vehicleId: target.vehicleId)
-                let existingActivityType = existingActivity?.content.state.activityType
-                let existingSyncDate = existingActivity?.content.state.status.syncDate
+                let existingState = existingActivity?.content.state.resolved()
+                let existingActivityType = existingState?.activityType
+                let existingSyncDate = existingState?.status.syncDate
 
                 guard var fetched = try await updateVehicleStatus(
                     vin: target.vin, vehicleId: target.vehicleId, container: container
@@ -335,7 +337,7 @@ final class LiveActivityManager {
             return // already ended (e.g. charging stopped -> updateActivity ended it)
         }
 
-        let state = activity.content.state
+        let state = activity.content.state.resolved()
         let stillLive = Self.isStillLive(activityType: state.activityType, status: status)
 
         guard stillLive else {
@@ -518,7 +520,7 @@ final class LiveActivityManager {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         if let existing = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id),
-           let existingSyncDate = existing.content.state.status.syncDate,
+           let existingSyncDate = existing.content.state.resolved().status.syncDate,
            let incomingSyncDate = status.syncDate,
            incomingSyncDate < existingSyncDate {
             AppLogger.liveActivity.info(
@@ -536,7 +538,7 @@ final class LiveActivityManager {
             // when the charge starts.
             type = .charging
         } else if let existing = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id),
-                  existing.content.state.activityType == .climate,
+                  existing.content.state.resolved().activityType == .climate,
                   status.climateStatus.airControlOn {
             // Keep an already-running command-initiated climate Live Activity
             // alive while climate is confirmed active instead of killing it
@@ -564,7 +566,7 @@ final class LiveActivityManager {
             return
         }
 
-        var updatedState = existingActivity.content.state
+        var updatedState = existingActivity.content.state.resolved()
         updatedState.status = status
         updatedState.isRefreshing = false
         if incrementWakeup {
@@ -589,7 +591,7 @@ final class LiveActivityManager {
             return
         }
 
-        var updatedState = existingActivity.content.state
+        var updatedState = existingActivity.content.state.resolved()
         updatedState.isRefreshing = isRefreshing
 
         // Same status as before, so it doesn't get any fresher.
@@ -770,8 +772,10 @@ final class LiveActivityManager {
         guard activityType == .charging else { return 1 }
         let fallback = wakeupIntervalMinutes(for: fallbackStatus, activityType: .charging)
         let activeChargingIntervals = Activity<VehicleActivityAttributes>.activities
-            .filter { Self.isLive($0) && $0.content.state.activityType == .charging }
-            .map { wakeupIntervalMinutes(for: $0.content.state.status, activityType: .charging) }
+            .filter(Self.isLive)
+            .map { $0.content.state.resolved() }
+            .filter { $0.activityType == .charging }
+            .map { wakeupIntervalMinutes(for: $0.status, activityType: .charging) }
         return activeChargingIntervals.min().map { min($0, fallback) } ?? fallback
     }
     #endif
@@ -792,7 +796,7 @@ final class LiveActivityManager {
         // the status fetch, before the wakeup handler has looked at the
         // card: leave the card alone so the handler can replace it by push.
         if let activity = existingActivity, type == .charging,
-           Self.shouldReplace(state: activity.content.state, with: status) {
+           Self.shouldReplace(state: activity.content.state.resolved(), with: status) {
             guard Self.isAppActive else { return }
             nonisolated(unsafe) let old = activity
             Task { await old.end(nil, dismissalPolicy: .immediate) }
@@ -800,7 +804,7 @@ final class LiveActivityManager {
         }
 
         if let activity = existingActivity {
-            let currentState = activity.content.state
+            let currentState = activity.content.state.resolved()
             let wasWaiting = currentState.status.evStatus?.isWaitingForScheduledCharge == true
             var contentState = currentState
             contentState.status = status
@@ -1012,23 +1016,7 @@ final class LiveActivityManager {
     /// readings. It is all the backend ever sees, and the app replaces
     /// it with the real status as soon as the card appears.
     private static var placeholderStatus: VehicleStatus {
-        VehicleStatus(
-            vin: "",
-            evStatus: VehicleStatus.EVStatus(
-                charging: true,
-                chargeSpeed: 0,
-                evRange: .init(range: Distance(length: 0, units: .miles), percentage: 0),
-                chargeTime: .seconds(0)
-            ),
-            location: .init(latitude: 0, longitude: 0),
-            lockStatus: .unknown,
-            climateStatus: .init(
-                defrostOn: false,
-                airControlOn: false,
-                steeringWheelHeatingOn: false,
-                temperature: Temperature(value: 72, units: .fahrenheit)
-            )
-        )
+        VehicleActivityAttributes.ContentState.placeholderStatus
     }
 
     /// Asks the backend to start a charging card with a push — the only
@@ -1364,6 +1352,32 @@ public struct VehicleActivityAttributes: ActivityAttributes {
         /// When the card started, for replacing a long-running waiting
         /// card before ActivityKit's 8-hour limit ends it mid-charge.
         public var startedAt: Date?
+        /// Optional base64 AES-256-GCM combined box carrying an encrypted JSON
+        /// `ContentState` payload from a self-hosted `BetterBlueServer` relayed
+        /// through `BetterBluePushRelay`. `nil` for standard unencrypted updates.
+        public var encryptedPayload: String?
+
+        /// Non-identifying stand-in status used for push-to-start placeholders
+        /// and as the cleartext shell when `encryptedPayload` carries the real state.
+        public nonisolated static var placeholderStatus: VehicleStatus {
+            VehicleStatus(
+                vin: "",
+                evStatus: VehicleStatus.EVStatus(
+                    charging: true,
+                    chargeSpeed: 0,
+                    evRange: .init(range: Distance(length: 0, units: .miles), percentage: 0),
+                    chargeTime: .seconds(0)
+                ),
+                location: .init(latitude: 0, longitude: 0),
+                lockStatus: .unknown,
+                climateStatus: .init(
+                    defrostOn: false,
+                    airControlOn: false,
+                    steeringWheelHeatingOn: false,
+                    temperature: Temperature(value: 72, units: .fahrenheit)
+                )
+            )
+        }
 
         public init(
             status: VehicleStatus,
@@ -1376,7 +1390,8 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             lastWakeupTime: Date? = nil,
             vehicleName: String? = nil,
             chargingColorName: String? = nil,
-            startedAt: Date? = nil
+            startedAt: Date? = nil,
+            encryptedPayload: String? = nil
         ) {
             self.status = status
             self.activityType = activityType
@@ -1389,6 +1404,99 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             self.vehicleName = vehicleName
             self.chargingColorName = chargingColorName
             self.startedAt = startedAt
+            self.encryptedPayload = encryptedPayload
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case status
+            case activityType
+            case activityState
+            case isRefreshing
+            case climatePresetName
+            case climatePresetIcon
+            case wakeupCount
+            case lastWakeupTime
+            case vehicleName
+            case chargingColorName
+            case startedAt
+            case encryptedPayload
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.encryptedPayload = try container.decodeIfPresent(String.self, forKey: .encryptedPayload)
+            let isEncryptedOnly = self.encryptedPayload != nil
+            self.status = try container.decodeIfPresent(VehicleStatus.self, forKey: .status) ?? Self.placeholderStatus
+            self.activityType = try container.decodeIfPresent(LiveActivityType.self, forKey: .activityType)
+                ?? (isEncryptedOnly ? .charging : .none)
+            self.activityState = try container.decodeIfPresent(LiveActivityState.self, forKey: .activityState)
+                ?? (isEncryptedOnly ? .starting : .running)
+            self.isRefreshing = try container.decodeIfPresent(Bool.self, forKey: .isRefreshing) ?? false
+            self.climatePresetName = try container.decodeIfPresent(String.self, forKey: .climatePresetName)
+            self.climatePresetIcon = try container.decodeIfPresent(String.self, forKey: .climatePresetIcon)
+            self.wakeupCount = try container.decodeIfPresent(Int.self, forKey: .wakeupCount) ?? 0
+            self.lastWakeupTime = try container.decodeIfPresent(Date.self, forKey: .lastWakeupTime)
+            self.vehicleName = try container.decodeIfPresent(String.self, forKey: .vehicleName)
+            self.chargingColorName = try container.decodeIfPresent(String.self, forKey: .chargingColorName)
+            self.startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            if let encryptedPayload {
+                // When carrying an E2EE envelope, omit all cleartext display fields
+                // so nothing identifying leaks to the relay and APNs stays well under 4 KB.
+                try container.encode(encryptedPayload, forKey: .encryptedPayload)
+                return
+            }
+            try container.encode(status, forKey: .status)
+            try container.encode(activityType, forKey: .activityType)
+            try container.encode(activityState, forKey: .activityState)
+            try container.encode(isRefreshing, forKey: .isRefreshing)
+            try container.encodeIfPresent(climatePresetName, forKey: .climatePresetName)
+            try container.encodeIfPresent(climatePresetIcon, forKey: .climatePresetIcon)
+            try container.encode(wakeupCount, forKey: .wakeupCount)
+            try container.encodeIfPresent(lastWakeupTime, forKey: .lastWakeupTime)
+            try container.encodeIfPresent(vehicleName, forKey: .vehicleName)
+            try container.encodeIfPresent(chargingColorName, forKey: .chargingColorName)
+            try container.encodeIfPresent(startedAt, forKey: .startedAt)
+        }
+
+        /// Decrypts `encryptedPayload` using the supplied key (or the shared Keychain
+        /// key when `key` is `nil`), returning the resolved cleartext `ContentState`.
+        /// Standard unencrypted states (`encryptedPayload == nil`) are returned unchanged.
+        public nonisolated func resolved(using key: SymmetricKey? = nil) -> ContentState {
+            guard let encryptedPayload else { return self }
+            guard let resolvedKey = key ?? LiveActivityCrypto.loadKey() else {
+                AppLogger.liveActivity.warning("Live Activity has encryptedPayload but no decryption key is stored")
+                return self
+            }
+            do {
+                var decrypted = try LiveActivityCrypto.decryptJSON(
+                    ContentState.self,
+                    from: encryptedPayload,
+                    key: resolvedKey
+                )
+                decrypted.encryptedPayload = nil
+                return decrypted
+            } catch {
+                AppLogger.liveActivity.error("Failed to decrypt Live Activity payload: \(error)")
+                return self
+            }
+        }
+
+        /// Produces a cleartext-free encrypted `ContentState` envelope suitable for
+        /// relaying through `BetterBluePushRelay`.
+        public nonisolated func encrypted(using key: SymmetricKey) throws -> ContentState {
+            var plain = self
+            plain.encryptedPayload = nil
+            let ciphertext = try LiveActivityCrypto.encryptJSON(plain, key: key)
+            return ContentState(
+                status: Self.placeholderStatus,
+                activityType: .charging,
+                activityState: .starting,
+                encryptedPayload: ciphertext
+            )
         }
     }
 

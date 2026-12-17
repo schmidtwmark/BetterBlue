@@ -17,4 +17,8 @@ BB_APP_GROUP = group.com.betterblue.shared
 // CloudKit container used for iCloud sync.
 BB_ICLOUD_CONTAINER = iCloud.com.markschmidt.BetterBlue
 
+// Keychain Access Group shared by the app, widgets, and watch targets
+// (prefixed with $(AppIdentifierPrefix) in entitlements and $(DEVELOPMENT_TEAM). in Info.plist).
+BB_KEYCHAIN_ACCESS_GROUP = $(BB_BUNDLE_ID_PREFIX).BetterBlue.shared
+
 #include? "Local.xcconfig"
