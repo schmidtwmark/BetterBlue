@@ -38,6 +38,8 @@ struct BetterBluePushRelayApp {
         )
         do {
             try await serviceGroup.run()
+        } catch is CancellationError {
+            logger.info("BetterBluePushRelay shut down cleanly")
         } catch {
             try? await apns.shutdown()
             throw error

@@ -21,11 +21,17 @@ public struct WakeupSchedulerService: Service {
 
     public func run() async throws {
         logger.info("Wakeup scheduler started (interval: \(intervalSeconds)s)")
-        try await cancelWhenGracefulShutdown {
+        await cancelWhenGracefulShutdown {
             while !Task.isCancelled {
-                try await Task.sleep(for: .seconds(intervalSeconds))
+                do {
+                    try await Task.sleep(for: .seconds(intervalSeconds))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
                 _ = await engine.tick()
             }
         }
+        logger.info("Wakeup scheduler stopped")
     }
 }

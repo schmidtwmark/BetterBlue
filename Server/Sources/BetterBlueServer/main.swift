@@ -64,6 +64,10 @@ struct BetterBlueServerApp {
             gracefulShutdownSignals: [.sigint, .sigterm],
             logger: logger
         )
-        try await group.run()
+        do {
+            try await group.run()
+        } catch is CancellationError {
+            logger.info("BetterBlueServer shut down cleanly")
+        }
     }
 }
