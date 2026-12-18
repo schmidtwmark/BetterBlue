@@ -588,4 +588,56 @@ struct BetterBlueServerTests {
         #expect(try await harness.store.getDelayedJob(id: runJob.id)?.status == .completed)
         #expect(harness.oemState.sentCommands.count == 1)
     }
+
+    @Test("Server-side account seeding encrypts accounts, returns them on first pair, and is idempotent")
+    func serverSideAccountSeeding() async throws {
+        let seedJSON = """
+            [
+              {
+                "brand": "hyundai",
+                "region": "US",
+                "username": "newuser@example.com",
+                "password": "server-only-password",
+                "pin": "4321",
+                "displayName": "Family IONIQ 5"
+              }
+            ]
+            """
+        let masterKey = SymmetricKey(size: .bits256)
+        let config = ServerConfig(
+            sqlitePath: ":memory:",
+            bootstrapToken: "bb_pair_seedtest123456",
+            accountsSeedJSON: seedJSON
+        )
+        let store = try SQLiteServerStore(path: ":memory:", masterKey: masterKey)
+        let auth = try await AuthService(store: store, config: config)
+        let oemState = StubOEMClient.SharedState(vin: "KM8SEED0000000001", accountId: UUID())
+        let oem = OEMSessionManager(
+            store: store,
+            clientProvider: StubClientProvider(state: oemState),
+            config: config
+        )
+
+        // First seed + second seed on restart must stay at 1 account (same UUID)
+        let seeded1 = try await oem.seedAccountsFromConfig()
+        #expect(seeded1 == 1)
+        let accountsAfterFirst = try await oem.listAccountSummaries()
+        #expect(accountsAfterFirst.count == 1)
+        let firstId = accountsAfterFirst[0].id
+
+        let seeded2 = try await oem.seedAccountsFromConfig()
+        #expect(seeded2 == 1)
+        let accountsAfterSecond = try await oem.listAccountSummaries()
+        #expect(accountsAfterSecond.count == 1)
+        #expect(accountsAfterSecond[0].id == firstId)
+
+        // Pairing a brand-new phone immediately receives the pre-seeded account
+        let pair = try await auth.pair(
+            request: PairRequest(token: "bb_pair_seedtest123456", deviceName: "Fresh iPhone", platform: "iOS"),
+            clientIP: "127.0.0.1",
+            accounts: accountsAfterSecond
+        )
+        #expect(pair.accounts.count == 1)
+        #expect(pair.accounts[0].username == "newuser@example.com")
+    }
 }

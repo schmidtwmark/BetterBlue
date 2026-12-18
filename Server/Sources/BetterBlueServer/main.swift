@@ -17,6 +17,10 @@ struct BetterBlueServerApp {
         let store = try SQLiteServerStore(path: config.sqlitePath, masterKey: masterKey)
         let auth = try await AuthService(store: store, config: config)
         let oem = OEMSessionManager(store: store, config: config)
+        let seededCount = try await oem.seedAccountsFromConfig()
+        if seededCount > 0 {
+            logger.info("Loaded \(seededCount) pre-configured account(s) into encrypted SQLite store")
+        }
         let relayClient = HTTPPushRelayClient(baseURL: config.pushRelayURL)
         let liveActivity = LiveActivityEngine(store: store, auth: auth, oem: oem, relayClient: relayClient)
         let jobs = DelayedJobEngine(store: store, oem: oem, liveActivityEngine: liveActivity)

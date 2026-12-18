@@ -93,6 +93,56 @@ public actor OEMSessionManager {
         try await store.deleteAccount(id: id)
     }
 
+    /// Seeds accounts on startup from `BETTERBLUE_ACCOUNTS_JSON` or
+    /// `BETTERBLUE_ACCOUNTS_FILE` (defaulting to `<dataDir>/accounts.json`),
+    /// encrypting credentials into SQLite. Matches existing accounts by
+    /// `(brand, region, lowercased username)` so restarts update credentials
+    /// idempotently without creating duplicates.
+    @discardableResult
+    public func seedAccountsFromConfig(now: Date = Date()) async throws -> Int {
+        var rawJSONData: Data?
+        if let envJSON = config.accountsSeedJSON {
+            rawJSONData = Data(envJSON.utf8)
+        } else if let seedFile = config.accountsSeedFile,
+                  FileManager.default.fileExists(atPath: seedFile) {
+            rawJSONData = try Data(contentsOf: URL(fileURLWithPath: seedFile))
+        }
+        guard let rawJSONData else { return 0 }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let seededRequests = try decoder.decode([AccountUpsertRequest].self, from: rawJSONData)
+        guard !seededRequests.isEmpty else { return 0 }
+
+        let existingAccounts = try await store.listAccounts()
+        var existingByKey: [String: StoredAccountRecord] = [:]
+        for record in existingAccounts {
+            let key = "\(record.brand.rawValue)|\(record.region.rawValue)|\(record.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            existingByKey[key] = record
+        }
+
+        var count = 0
+        for req in seededRequests {
+            let key = "\(req.brand.rawValue)|\(req.region.rawValue)|\(req.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            let resolvedId = req.id ?? existingByKey[key]?.id ?? UUID()
+            let merged = AccountUpsertRequest(
+                id: resolvedId,
+                brand: req.brand,
+                region: req.region,
+                username: req.username,
+                password: req.password,
+                pin: req.pin,
+                displayName: req.displayName,
+                deviceId: req.deviceId,
+                rememberMeToken: req.rememberMeToken
+            )
+            _ = try await upsertAccount(merged, now: now)
+            count += 1
+        }
+        logger.info("Seeded \(count) automaker account(s) from server configuration")
+        return count
+    }
+
     public func loginAccount(id: UUID, now: Date = Date()) async throws -> AccountSummary {
         var record = try await requireAccount(id: id)
         let (token, updatedDeviceId) = try await performLogin(record: record)

@@ -40,6 +40,10 @@ services:
       BETTERBLUE_BOOTSTRAP_TOKEN: "${BETTERBLUE_BOOTSTRAP_TOKEN:-}"
       BETTERBLUE_MASTER_KEY: "${BETTERBLUE_MASTER_KEY:-}"
       BETTERBLUE_LIVE_ACTIVITY_KEY: "${BETTERBLUE_LIVE_ACTIVITY_KEY:-}"
+      # Optional: seed automaker accounts directly on the server (JSON array)
+      # so brand-new BetterBlue installs never need to enter automaker credentials.
+      # Alternatively mount a file at /data/accounts.json.
+      BETTERBLUE_ACCOUNTS_JSON: "${BETTERBLUE_ACCOUNTS_JSON:-}"
     volumes:
       - betterblue_server_data:/data
 

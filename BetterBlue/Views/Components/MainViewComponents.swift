@@ -15,6 +15,7 @@ struct EmptyAccountsView: View {
     /// that tear down this view through the 0xdead10cc guard. The
     /// view here only owns the buttons that *trigger* the sheets.
     @Binding var showingAddAccount: Bool
+    @Binding var showingSelfHostedPairing: Bool
     @Binding var showingTroubleshooting: Bool
 
     var body: some View {
@@ -38,6 +39,22 @@ struct EmptyAccountsView: View {
                 id: "add-account",
                 in: transition,
             )
+
+            VStack(spacing: 6) {
+                Button {
+                    showingSelfHostedPairing = true
+                } label: {
+                    Label("Connect to Self-Hosted Server", systemImage: "server.rack")
+                }
+                .buttonStyle(.bordered)
+
+                if let hintURL = SelfHostedConfig.iCloudHintServerURL,
+                   let host = URL(string: hintURL)?.host {
+                    Text("Found your server: \(host)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             Button {
                 showingTroubleshooting = true

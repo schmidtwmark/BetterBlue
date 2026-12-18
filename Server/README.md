@@ -21,7 +21,25 @@ docker compose -f Server/docker-compose.yml up -d
 docker logs betterblue-server
 ```
 
-On first boot, `betterblue-server` prints a one-time `bb_pair_...` bootstrap pairing token. Enter your server URL + token in BetterBlue (**Settings → Self-Hosted Server**). As soon as your first device pairs, the bootstrap token is invalidated and subsequent devices pair using 5-minute single-use invite codes generated from an already-paired device.
+On first boot, `betterblue-server` prints a one-time `bb_pair_...` bootstrap pairing token. Enter your server URL + token in BetterBlue (**Settings → Self-Hosted Server**, or tap **Connect to Self-Hosted Server** on a fresh install). As soon as your first device pairs, the bootstrap token is invalidated and subsequent devices pair using 5-minute single-use invite codes generated from an already-paired device.
+
+**Optional — Pre-configure accounts on the server (zero passwords in the iOS app):**
+
+Set `BETTERBLUE_ACCOUNTS_JSON` (or drop `/data/accounts.json` on the mounted volume) with a JSON array:
+
+```json
+[
+  {
+    "brand": "hyundai",
+    "region": "US",
+    "username": "you@example.com",
+    "password": "your-password",
+    "pin": "1234"
+  }
+]
+```
+
+`BetterBlueServer` encrypts those credentials into SQLite on boot and returns the account metadata to your phone immediately on pairing — no username/password entry needed in the app.
 
 **Private access with Tailscale Serve (recommended for home servers):**
 

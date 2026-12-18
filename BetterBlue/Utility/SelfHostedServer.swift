@@ -24,6 +24,8 @@ enum SelfHostedConfig {
         static let serverVersion = "SelfHostedServer.serverVersion"
         static let pairedWatchDeviceId = "SelfHostedServer.pairedWatchDeviceId"
         static let pairedWatchServerURL = "SelfHostedServer.pairedWatchServerURL"
+        static let dismissedICloudHintURL = "SelfHostedServer.dismissedICloudHintURL"
+        static let iCloudServerURL = "SelfHostedServer.iCloudServerURL"
     }
 
     private nonisolated static var defaults: UserDefaults {
@@ -71,6 +73,43 @@ enum SelfHostedConfig {
         }
     }
 
+    /// Non-secret server URL synced across the user's Apple ID via iCloud KVS
+    /// so other devices (iPad, Mac, second iPhone) detect that Self-Hosted Mode
+    /// is active and prompt to pair instead of silently fighting for direct OEM sessions.
+    nonisolated static var iCloudHintServerURL: String? {
+        get {
+            guard let raw = NSUbiquitousKeyValueStore.default.string(forKey: Keys.iCloudServerURL) else {
+                return nil
+            }
+            let normalized = normalizeURL(raw)
+            return normalized.isEmpty ? nil : normalized
+        }
+        set {
+            if let newValue {
+                let normalized = normalizeURL(newValue)
+                if !normalized.isEmpty {
+                    NSUbiquitousKeyValueStore.default.set(normalized, forKey: Keys.iCloudServerURL)
+                    NSUbiquitousKeyValueStore.default.synchronize()
+                    return
+                }
+            }
+            NSUbiquitousKeyValueStore.default.removeObject(forKey: Keys.iCloudServerURL)
+            NSUbiquitousKeyValueStore.default.synchronize()
+        }
+    }
+
+    nonisolated static var dismissedICloudHintURL: String? {
+        get { defaults.string(forKey: Keys.dismissedICloudHintURL) }
+        set { defaults.set(newValue, forKey: Keys.dismissedICloudHintURL) }
+    }
+
+    /// True on an unpaired iCloud-synced device when another device on the same
+    /// Apple ID has paired with a self-hosted BetterBlueServer.
+    nonisolated static var needsPairingOnThisDevice: Bool {
+        guard !isConfigured, let hint = iCloudHintServerURL else { return false }
+        return dismissedICloudHintURL != hint
+    }
+
     /// True when paired with a self-hosted `BetterBlueServer` and active.
     nonisolated static var isConfigured: Bool {
         isEnabled && !serverURL.isEmpty && deviceToken != nil
@@ -83,12 +122,20 @@ enum SelfHostedConfig {
         liveActivityEncryptionKey: String,
         serverVersion: String?
     ) throws {
+        let normalized = normalizeURL(serverURL)
         try SharedKeychain.saveString(deviceToken, forKey: .selfHostedDeviceToken)
         try LiveActivityCrypto.saveKeyBase64(liveActivityEncryptionKey)
-        self.serverURL = serverURL
+        self.serverURL = normalized
         self.deviceId = deviceId
         self.serverVersion = serverVersion
         self.isEnabled = true
+        self.dismissedICloudHintURL = nil
+        self.iCloudHintServerURL = normalized
+    }
+
+    nonisolated static func clearICloudHint() {
+        iCloudHintServerURL = nil
+        dismissedICloudHintURL = nil
     }
 
     nonisolated static func clearPairing() {

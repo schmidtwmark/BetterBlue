@@ -12,6 +12,8 @@ public struct ServerConfig: Sendable {
     public let liveActivityKeyBase64: String?
     public let pushRelayURL: String
     public let publicURL: String?
+    public let accountsSeedJSON: String?
+    public let accountsSeedFile: String?
     public let statusCacheTTLSeconds: TimeInterval
     public let pollTickSeconds: Int
     public let inviteTTLSeconds: TimeInterval
@@ -27,6 +29,8 @@ public struct ServerConfig: Sendable {
         liveActivityKeyBase64: String? = nil,
         pushRelayURL: String = ServerConfig.defaultPushRelayURL,
         publicURL: String? = nil,
+        accountsSeedJSON: String? = nil,
+        accountsSeedFile: String? = nil,
         statusCacheTTLSeconds: TimeInterval = 30,
         pollTickSeconds: Int = 15,
         inviteTTLSeconds: TimeInterval = 5 * 60,
@@ -41,6 +45,8 @@ public struct ServerConfig: Sendable {
         self.liveActivityKeyBase64 = liveActivityKeyBase64
         self.pushRelayURL = pushRelayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.publicURL = publicURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.accountsSeedJSON = accountsSeedJSON
+        self.accountsSeedFile = accountsSeedFile
         self.statusCacheTTLSeconds = statusCacheTTLSeconds
         self.pollTickSeconds = max(5, pollTickSeconds)
         self.inviteTTLSeconds = inviteTTLSeconds
@@ -59,6 +65,11 @@ public struct ServerConfig: Sendable {
         let relayURL = env["PUSH_RELAY_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? defaultPushRelayURL
         let publicURL = env["PUBLIC_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let accountsSeedJSON = env["BETTERBLUE_ACCOUNTS_JSON"]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let explicitSeedFile = env["BETTERBLUE_ACCOUNTS_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let defaultSeedFile: String? = sqlitePath == ":memory:"
+            ? nil
+            : URL(fileURLWithPath: sqlitePath).deletingLastPathComponent().appendingPathComponent("accounts.json").path
         let cacheTTL = env["STATUS_CACHE_TTL_SECONDS"].flatMap(TimeInterval.init) ?? 30
         let pollTick = env["POLL_TICK_SECONDS"].flatMap(Int.init) ?? 15
 
@@ -71,6 +82,8 @@ public struct ServerConfig: Sendable {
             liveActivityKeyBase64: liveActivityKey,
             pushRelayURL: relayURL,
             publicURL: publicURL,
+            accountsSeedJSON: accountsSeedJSON,
+            accountsSeedFile: explicitSeedFile ?? defaultSeedFile,
             statusCacheTTLSeconds: cacheTTL,
             pollTickSeconds: pollTick
         )

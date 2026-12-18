@@ -40,7 +40,10 @@ struct SelfHostedServerView: View {
     @State private var mfaState = MFAFlowState()
 
     init(prefillURL: String? = nil, prefillToken: String? = nil) {
-        _serverURLInput = State(initialValue: prefillURL ?? SelfHostedConfig.serverURL)
+        let fallbackURL = SelfHostedConfig.serverURL.isEmpty
+            ? (SelfHostedConfig.iCloudHintServerURL ?? "")
+            : SelfHostedConfig.serverURL
+        _serverURLInput = State(initialValue: prefillURL ?? fallbackURL)
         _pairingTokenInput = State(initialValue: prefillToken ?? "")
     }
 
@@ -413,6 +416,7 @@ struct SelfHostedServerView: View {
             try await syncAccountsBidirectionally(serverAccounts: response.accounts)
             // Automatically mint & deliver a dedicated revocable token to paired Apple Watch
             let watchNote = await WatchPairingSync.shared.syncToWatch(force: true)
+            NotificationCenter.default.post(name: .selfHostedConfigChanged, object: nil)
             await refreshServerDashboard()
             if let watchNote {
                 statusMessage = "Paired! \(watchNote)"
@@ -571,13 +575,20 @@ struct SelfHostedServerView: View {
     }
 
     private func unpair() async {
-        if let watchId = SelfHostedConfig.pairedWatchDeviceId {
+        let myId = SelfHostedConfig.deviceId
+        let watchId = SelfHostedConfig.pairedWatchDeviceId
+        let hasOtherDevices = devices.contains { $0.id != myId && $0.id != watchId }
+
+        if let watchId {
             try? await SelfHostedClient.revokeDevice(id: watchId)
         }
-        if let myId = SelfHostedConfig.deviceId {
+        if let myId {
             try? await SelfHostedClient.revokeDevice(id: myId)
         }
         SelfHostedConfig.clearPairing()
+        if !hasOtherDevices {
+            SelfHostedConfig.clearICloudHint()
+        }
         isConfigured = false
         health = nil
         devices = []
@@ -590,6 +601,7 @@ struct SelfHostedServerView: View {
         }
         await LiveActivityManager.shared.handleSelfHostedModeChanged()
         _ = await WatchPairingSync.shared.syncToWatch(force: true)
+        NotificationCenter.default.post(name: .selfHostedConfigChanged, object: nil)
     }
 
     private func generateQRCode(from string: String) -> UIImage? {

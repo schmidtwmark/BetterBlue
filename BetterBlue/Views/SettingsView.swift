@@ -145,9 +145,19 @@ struct SettingsView: View {
                         HStack {
                             Label("Self-Hosted Server", systemImage: "server.rack")
                             Spacer()
-                            Text(SelfHostedConfig.isConfigured ? "Connected" : "Off")
-                                .font(.caption)
-                                .foregroundStyle(SelfHostedConfig.isConfigured ? .green : .secondary)
+                            if SelfHostedConfig.isConfigured {
+                                Text("Connected")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else if SelfHostedConfig.needsPairingOnThisDevice {
+                                Text("Pair Needed")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("Off")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 } header: {
