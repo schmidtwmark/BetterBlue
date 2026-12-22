@@ -849,5 +849,39 @@ struct BetterBlueServerTests {
         } else {
             Issue.record("Expected encryptedPayload on failed confirmation push")
         }
+
+        // 3. Start Climate confirmed: transitions in a SINGLE E2EE update directly into
+        // running climate state (no intermediate redraw) and registers persistent polling.
+        harness.oemState.currentStatus.climateStatus.airControlOn = true
+        let climateToken = String(repeating: "e", count: 160)
+        await harness.liveActivity.runCommandConfirmation(
+            deviceId: pairResp.deviceId,
+            vehicle: summary,
+            pushToken: climateToken,
+            pendingCommand: "startClimate",
+            restoreActivityType: nil,
+            vehicleName: "IONIQ 5",
+            chargingColorName: "green",
+            climatePresetName: "Warm Up",
+            climatePresetIcon: "sun.max",
+            initialDelaySeconds: 0,
+            retryDelaySeconds: 0,
+            maxAttempts: 2,
+            confirmationDisplaySeconds: 0,
+            sleep: { _ in }
+        )
+        let pushesAfterClimate = await harness.relay.pushes
+        #expect(pushesAfterClimate.count == 5)
+        #expect(pushesAfterClimate[4].event == .update)
+        if case .object(let climateState) = pushesAfterClimate[4].contentState,
+           case .string(let climateEnc) = climateState["encryptedPayload"] {
+            let climateDecoded = try LiveActivityCipher.decryptJSON(EncryptedContentStatePayload.self, from: climateEnc, key: key)
+            #expect(climateDecoded.activityType == "climate")
+            #expect(climateDecoded.commandProgress == nil)
+            #expect(climateDecoded.climatePresetName == "Warm Up")
+            #expect(climateDecoded.startedAt != nil)
+        } else {
+            Issue.record("Expected encryptedPayload on climate confirmation push")
+        }
     }
 }

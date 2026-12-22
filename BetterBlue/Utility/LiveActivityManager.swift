@@ -1149,8 +1149,12 @@ final class LiveActivityManager {
             )
 
             // 1. Commands that transition into a long-running Live Activity (Start Charge / Start Climate).
+            // Transition directly into the live running state in a single update so the card
+            // animates smoothly without redrawing through an intermediate confirmation screen.
             if let persistentType = session.kind.transitionsToPersistentActivityType {
                 state.activityType = persistentType
+                state.startedAt = completedAt
+                state.commandProgress = nil
                 let staleDate = Self.staleDate(for: state.status)
                 await liveActivity.update(ActivityContent(state: state, staleDate: staleDate))
 
@@ -1172,19 +1176,6 @@ final class LiveActivityManager {
                         intervalMinutes: interval,
                         startAt: Self.wakeupStart(for: state.status, activityType: .charging, deferInitialChargingWakeup: true)
                     )
-                }
-
-                // Transition smoothly to the full Climate or Charging view once confirmed
-                // (or after a short pause for Climate / already-charging EVs).
-                let shouldClearOverlay = persistentType == .climate
-                    || state.status.evStatus?.charging == true
-                if shouldClearOverlay {
-                    try? await Task.sleep(for: .seconds(1.8))
-                    if Self.isLive(liveActivity) {
-                        var steadyState = liveActivity.content.state.resolved()
-                        steadyState.commandProgress = nil
-                        await liveActivity.update(ActivityContent(state: steadyState, staleDate: staleDate))
-                    }
                 }
                 return
             }
@@ -1432,6 +1423,9 @@ final class LiveActivityManager {
             let wasWaiting = currentState.status.evStatus?.isWaitingForScheduledCharge == true
             var contentState = currentState
             contentState.status = status
+            if currentState.activityType != type && type == .climate {
+                contentState.startedAt = Date()
+            }
             contentState.activityType = type
             contentState.climatePresetName = climatePresetName ?? currentState.climatePresetName
             contentState.climatePresetIcon = climatePresetIcon ?? currentState.climatePresetIcon

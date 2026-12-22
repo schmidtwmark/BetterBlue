@@ -319,10 +319,12 @@ public actor LiveActivityEngine {
                 completedAt: now
             )
 
-            // 1. Start Charge / Start Climate: confirm and hand over to persistent adaptive polling.
+            // 1. Start Charge / Start Climate: transition directly into the live running card
+            // in a single update (no intermediate redraw) and anchor `startedAt` to confirmation
+            // time so the climate runtime timer starts cleanly at 0:00.
             if let persistentType {
                 let staleInterval = Self.staleIntervalSeconds(activityType: persistentType, status: latestStatus)
-                let confirmPayload = EncryptedContentStatePayload(
+                let runningPayload = EncryptedContentStatePayload(
                     status: latestStatus,
                     activityType: persistentType,
                     activityState: "running",
@@ -333,17 +335,18 @@ public actor LiveActivityEngine {
                     lastWakeupTime: now,
                     vehicleName: vehicleName,
                     chargingColorName: chargingColorName,
-                    startedAt: startedAt,
-                    commandProgress: succeededProgress
+                    startedAt: now,
+                    commandProgress: nil
                 )
                 _ = try? await pushEncrypted(
                     pushToken: pushToken,
                     event: .update,
-                    payload: confirmPayload,
+                    payload: runningPayload,
                     staleDate: now.addingTimeInterval(staleInterval)
                 )
 
-                // Register persistent Live Activity so normal adaptive polling continues.
+                // Register persistent Live Activity so normal adaptive polling continues
+                // with the exact confirmation `startedAt`.
                 let registration = LiveActivityRegistration(
                     pushToken: pushToken,
                     deviceId: deviceId,
@@ -354,37 +357,13 @@ public actor LiveActivityEngine {
                     chargingColorName: chargingColorName,
                     climatePresetName: climatePresetName,
                     climatePresetIcon: climatePresetIcon,
-                    startedAt: startedAt,
+                    startedAt: now,
                     lastPushedAt: now,
                     lastPolledAt: now,
                     wakeupCount: 1
                 )
                 try? await store.upsertLiveActivity(registration)
                 lastPushToStartByVIN.removeValue(forKey: vin)
-
-                await sleep(confirmationDisplaySeconds)
-                if Task.isCancelled { return }
-
-                let steadyPayload = EncryptedContentStatePayload(
-                    status: latestStatus,
-                    activityType: persistentType,
-                    activityState: "running",
-                    isRefreshing: false,
-                    climatePresetName: climatePresetName,
-                    climatePresetIcon: climatePresetIcon,
-                    wakeupCount: 1,
-                    lastWakeupTime: Date(),
-                    vehicleName: vehicleName,
-                    chargingColorName: chargingColorName,
-                    startedAt: startedAt,
-                    commandProgress: nil
-                )
-                _ = try? await pushEncrypted(
-                    pushToken: pushToken,
-                    event: .update,
-                    payload: steadyPayload,
-                    staleDate: Date().addingTimeInterval(staleInterval)
-                )
                 return
             }
 
