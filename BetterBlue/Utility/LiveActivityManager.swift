@@ -537,20 +537,20 @@ final class LiveActivityManager {
         }
 
         var type: LiveActivityType = .none
+        let existingType = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id)?
+            .content.state.resolved().activityType
+        let isPendingClimateCommand = existingType == .climate && commandPollTasksByVIN[vehicle.vin] != nil
 
         if vehicle.debugLiveActivity {
             type = .debug
+        } else if existingType == .climate && (status.climateStatus.airControlOn || isPendingClimateCommand) {
+            // Keep a user-initiated climate Live Activity in front even when the car
+            // is plugged in and drawing shore power / waiting on a charge schedule.
+            type = .climate
         } else if status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true {
             // Waiting for the schedule gets the charging card too, showing
             // when the charge starts.
             type = .charging
-        } else if let existing = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id),
-                  existing.content.state.resolved().activityType == .climate,
-                  status.climateStatus.airControlOn {
-            // Keep an already-running command-initiated climate Live Activity
-            // alive while climate is confirmed active instead of killing it
-            // during its own post-command poll.
-            type = .climate
         }
 
         if type != .none {
@@ -714,7 +714,12 @@ final class LiveActivityManager {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                await self?.retireActivity(forVIN: vin, vehicleId: vehicleId, reason: "command state did not confirm")
+                if type == .climate, chargingOrWaiting, vehicle.isLive,
+                   let fallbackStatus = self?.createStatusFromVehicle(vehicle) {
+                    self?.startOrUpdateActivity(for: vehicle, status: fallbackStatus, type: .charging)
+                } else {
+                    await self?.retireActivity(forVIN: vin, vehicleId: vehicleId, reason: "command state did not confirm")
+                }
             }
         }
         #endif

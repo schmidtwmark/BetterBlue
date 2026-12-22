@@ -270,8 +270,10 @@ public actor LiveActivityEngine {
         }
 
         // Phase 2: Auto-detect charging start on idle EVs and send push-to-start
-        let activeChargingVINs = Set(registrations.filter { $0.activityType == "charging" }.map(\.vin))
-        let autoStarted = await pollIdleEVsForChargeStart(now: now, activeChargingVINs: activeChargingVINs)
+        // Skip any VIN that already has an active Live Activity (charging, climate, or debug)
+        // so starting climate while plugged in doesn't trigger a duplicate charging card.
+        let activeActivityVINs = Set(registrations.map(\.vin))
+        let autoStarted = await pollIdleEVsForChargeStart(now: now, activeChargingVINs: activeActivityVINs)
 
         return LiveActivityTickSummary(
             active: registrations.count,

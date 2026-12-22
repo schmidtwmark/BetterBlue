@@ -331,6 +331,70 @@ private struct WaitingIslandLabel: View {
     }
 }
 
+/// Compact secondary line shown under a Climate Live Activity when the car is
+/// also plugged in / drawing shore power so both states are clear at a glance.
+private struct ClimateChargingSubstatusView: View {
+    let evStatus: VehicleStatus.EVStatus
+    let chargingColor: Color
+
+    var body: some View {
+        if evStatus.charging {
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.fill")
+                    .font(.caption2)
+                    .foregroundColor(chargingColor)
+                if evStatus.chargeSpeed > 0 {
+                    Text("Charging · \(String(format: "%.1f kW", evStatus.chargeSpeed)) · \(Int(evStatus.evRange.percentage))%")
+                } else {
+                    Text("Charging · \(Int(evStatus.evRange.percentage))%")
+                }
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .monospacedDigit()
+        } else if evStatus.isWaitingForScheduledCharge {
+            HStack(spacing: 4) {
+                Image(systemName: "powerplug.fill")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Text("Plugged in · \(Int(evStatus.evRange.percentage))%")
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .monospacedDigit()
+        }
+    }
+}
+
+/// Compact badge shown alongside a Charging Live Activity when climate is also running.
+private struct ChargingClimateSubstatusView: View {
+    let climateStatus: VehicleStatus.ClimateStatus
+    let climateColor: Color
+    let presetName: String?
+    let presetIcon: String?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: presetIcon ?? "fan.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(climateColor)
+            if let presetName {
+                Text("\(presetName) Active")
+                    .font(.caption.weight(.medium))
+            } else {
+                Text("Climate Active")
+                    .font(.caption.weight(.medium))
+            }
+            if climateStatus.temperature.isPlausibleForDisplay {
+                Text("· \(climateStatus.temperature.units.format(climateStatus.temperature.value, to: AppSettings.liveTemperatureUnit()))")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+    }
+}
+
 /// The footer's time: "Updated 6:39 PM", or once the content is past its
 /// stale date, "Last updated 6:39 PM" behind a clock badge, so a card
 /// that stopped updating doesn't pass for a live one.
@@ -443,19 +507,38 @@ struct DynamicIslandExpandedContentView: View {
                     showHeader: false,
                     chargingColor: charging.barColor
                 )
+                if state.status.climateStatus.airControlOn {
+                    ChargingClimateSubstatusView(
+                        climateStatus: state.status.climateStatus,
+                        climateColor: CustomColor.color(
+                            forName: context.attributes.startClimateColorName,
+                            default: "blue"
+                        ),
+                        presetName: state.climatePresetName,
+                        presetIcon: state.climatePresetIcon
+                    )
+                }
             }
 
             // Climate status
             if state.activityType == .climate {
                 HStack {
-                    if let presetName = state.climatePresetName {
-                        Text("\(presetName) Climate Preset Active")
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                    } else {
-                        Text(state.activityType.message(for: state.activityState))
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let presetName = state.climatePresetName {
+                            Text("\(presetName) Climate Preset Active")
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                        } else {
+                            Text(state.activityType.message(for: state.activityState))
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                        }
+                        if let evStatus, evStatus.charging || evStatus.isWaitingForScheduledCharge {
+                            ClimateChargingSubstatusView(
+                                evStatus: evStatus,
+                                chargingColor: charging.barColor
+                            )
+                        }
                     }
                     Spacer()
                 }
@@ -732,6 +815,17 @@ struct VehicleActivityContentView: View {
                     targetSOC: evStatus?.currentTargetSOC,
                     chargingColor: charging.barColor
                 )
+                if state.status.climateStatus.airControlOn {
+                    ChargingClimateSubstatusView(
+                        climateStatus: state.status.climateStatus,
+                        climateColor: CustomColor.color(
+                            forName: context.attributes.startClimateColorName,
+                            default: "blue"
+                        ),
+                        presetName: state.climatePresetName,
+                        presetIcon: state.climatePresetIcon
+                    )
+                }
             }
 
             // Climate status (if climate is running)
@@ -744,14 +838,22 @@ struct VehicleActivityContentView: View {
                             default: "blue"
                         ))
 
-                    if let presetName = state.climatePresetName {
-                        Text("\(presetName) Climate Preset Active")
-                            .font(.headline)
-                            .fontWeight(.semibold)
-                    } else {
-                        Text(state.activityType.message(for: state.activityState))
-                            .font(.headline)
-                            .fontWeight(.semibold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let presetName = state.climatePresetName {
+                            Text("\(presetName) Climate Preset Active")
+                                .font(.headline)
+                                .fontWeight(.semibold)
+                        } else {
+                            Text(state.activityType.message(for: state.activityState))
+                                .font(.headline)
+                                .fontWeight(.semibold)
+                        }
+                        if let evStatus, evStatus.charging || evStatus.isWaitingForScheduledCharge {
+                            ClimateChargingSubstatusView(
+                                evStatus: evStatus,
+                                chargingColor: charging.barColor
+                            )
+                        }
                     }
 
                     Spacer()
