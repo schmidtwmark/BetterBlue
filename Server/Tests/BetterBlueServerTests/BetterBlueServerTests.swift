@@ -758,4 +758,96 @@ struct BetterBlueServerTests {
         let summary2 = await harness.liveActivity.tick(now: t0.addingTimeInterval(180))
         #expect(summary2.autoStarted == 0)
     }
+
+    @Test("LiveActivityEngine confirms pending lock/startCharge commands live and pushes E2EE result")
+    func serverCommandConfirmation() async throws {
+        let vin = "KM8KRDDF0CMD12345"
+        let harness = try await makeTestHarness(vin: vin)
+
+        let pairResp = try await harness.auth.pair(
+            request: PairRequest(token: "bb_pair_testbootstrap1234567890", deviceName: "iPhone", platform: "iOS"),
+            clientIP: "127.0.0.1",
+            accounts: []
+        )
+        _ = try await harness.oem.upsertAccount(AccountUpsertRequest(
+            id: harness.accountId,
+            brand: .hyundai,
+            region: .usa,
+            username: "u@example.com",
+            password: "pw",
+            pin: "1234"
+        ))
+        _ = try await harness.oem.refreshVehicles(forAccount: harness.accountId)
+        guard let summary = try await harness.store.getVehicle(vin: vin) else {
+            Issue.record("Expected seeded vehicle")
+            return
+        }
+
+        // 1. Lock command confirmed: should push E2EE .update (succeeded) then .end
+        harness.oemState.currentStatus.lockStatus = .locked
+        let lockToken = String(repeating: "c", count: 160)
+        await harness.liveActivity.runCommandConfirmation(
+            deviceId: pairResp.deviceId,
+            vehicle: summary,
+            pushToken: lockToken,
+            pendingCommand: "lock",
+            restoreActivityType: nil,
+            vehicleName: "IONIQ 5",
+            chargingColorName: "green",
+            climatePresetName: nil,
+            climatePresetIcon: nil,
+            initialDelaySeconds: 0,
+            retryDelaySeconds: 0,
+            maxAttempts: 2,
+            confirmationDisplaySeconds: 0,
+            sleep: { _ in }
+        )
+
+        let pushesAfterLock = await harness.relay.pushes
+        #expect(pushesAfterLock.count == 2)
+        #expect(pushesAfterLock[0].event == .update)
+        #expect(pushesAfterLock[1].event == .end)
+
+        let key = try LiveActivityCipher.parseKey(base64: await harness.auth.liveActivityKeyString())
+        guard case .object(let firstState) = pushesAfterLock[0].contentState,
+              case .string(let enc) = firstState["encryptedPayload"] else {
+            Issue.record("Expected encryptedPayload on command confirmation push")
+            return
+        }
+        let decoded = try LiveActivityCipher.decryptJSON(EncryptedContentStatePayload.self, from: enc, key: key)
+        #expect(decoded.commandProgress?.kind == "lock")
+        #expect(decoded.commandProgress?.phase == "succeeded")
+        #expect(decoded.status.lockStatus == .locked)
+
+        // 2. Unlock command not confirmed (car stays locked): should push E2EE .update (failed) then .end
+        let failToken = String(repeating: "d", count: 160)
+        await harness.liveActivity.runCommandConfirmation(
+            deviceId: pairResp.deviceId,
+            vehicle: summary,
+            pushToken: failToken,
+            pendingCommand: "unlock",
+            restoreActivityType: nil,
+            vehicleName: "IONIQ 5",
+            chargingColorName: "green",
+            climatePresetName: nil,
+            climatePresetIcon: nil,
+            initialDelaySeconds: 0,
+            retryDelaySeconds: 0,
+            maxAttempts: 2,
+            confirmationDisplaySeconds: 0,
+            sleep: { _ in }
+        )
+        let pushesAfterFail = await harness.relay.pushes
+        #expect(pushesAfterFail.count == 4)
+        #expect(pushesAfterFail[2].event == .update)
+        #expect(pushesAfterFail[3].event == .end)
+        if case .object(let failState) = pushesAfterFail[2].contentState,
+           case .string(let failEnc) = failState["encryptedPayload"] {
+            let failDecoded = try LiveActivityCipher.decryptJSON(EncryptedContentStatePayload.self, from: failEnc, key: key)
+            #expect(failDecoded.commandProgress?.kind == "unlock")
+            #expect(failDecoded.commandProgress?.phase == "failed")
+        } else {
+            Issue.record("Expected encryptedPayload on failed confirmation push")
+        }
+    }
 }

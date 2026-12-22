@@ -4,6 +4,29 @@ import Crypto
 import Foundation
 import Logging
 
+/// Matches `LiveActivityCommandProgress` in `BetterBlue/Utility/LiveActivityManager.swift`.
+public struct EncryptedCommandProgressPayload: Codable, Sendable, Equatable {
+    public let kind: String
+    public let phase: String
+    public let startedAt: Date
+    public let completedAt: Date?
+    public let detail: String?
+
+    public init(
+        kind: String,
+        phase: String,
+        startedAt: Date,
+        completedAt: Date? = nil,
+        detail: String? = nil
+    ) {
+        self.kind = kind
+        self.phase = phase
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.detail = detail
+    }
+}
+
 /// Inner cleartext payload encrypted with AES-256-GCM (`LiveActivityCipher.encryptJSON`)
 /// before being wrapped in `{ "encryptedPayload": "<base64>" }` and sent via
 /// `BetterBluePushRelay`. Field names and ISO-8601 date encoding match
@@ -20,6 +43,7 @@ public struct EncryptedContentStatePayload: Codable, Sendable {
     public let vehicleName: String?
     public let chargingColorName: String?
     public let startedAt: Date?
+    public let commandProgress: EncryptedCommandProgressPayload?
 
     public init(
         status: VehicleStatus,
@@ -32,7 +56,8 @@ public struct EncryptedContentStatePayload: Codable, Sendable {
         lastWakeupTime: Date? = nil,
         vehicleName: String? = nil,
         chargingColorName: String? = nil,
-        startedAt: Date? = nil
+        startedAt: Date? = nil,
+        commandProgress: EncryptedCommandProgressPayload? = nil
     ) {
         self.status = status
         self.activityType = activityType
@@ -45,6 +70,7 @@ public struct EncryptedContentStatePayload: Codable, Sendable {
         self.vehicleName = vehicleName
         self.chargingColorName = chargingColorName
         self.startedAt = startedAt
+        self.commandProgress = commandProgress
     }
 }
 
@@ -94,6 +120,11 @@ public actor LiveActivityEngine {
     private var lastPushToStartByVIN: [String: Date] = [:]
     /// Minimum cooldown between push-to-start attempts for the same VIN (15 minutes).
     private let pushToStartCooldownSeconds: TimeInterval = 15 * 60
+    /// Active server-side command confirmation loops keyed by "\(deviceId):\(vin)".
+    private var commandConfirmationTasks: [String: Task<Void, Never>] = [:]
+    /// VINs currently undergoing command confirmation so periodic `tick()` does not
+    /// overwrite an overlaid command progress state before confirmation completes.
+    private var confirmingVINs: Set<String> = []
 
     public init(
         store: SQLiteServerStore,
@@ -128,6 +159,23 @@ public actor LiveActivityEngine {
             guard let vehicle = try await store.getVehicle(vin: request.vin) else {
                 throw ServerStoreError.notFound("Vehicle not found: \(request.vin)")
             }
+
+            if let pendingCommand = request.pendingCommand, !pendingCommand.isEmpty {
+                startCommandConfirmation(
+                    deviceId: deviceId,
+                    vehicle: vehicle,
+                    pushToken: token,
+                    pendingCommand: pendingCommand,
+                    restoreActivityType: request.restoreActivityType,
+                    vehicleName: request.vehicleName ?? vehicle.displayName ?? vehicle.vehicle.model,
+                    chargingColorName: request.chargingColorName ?? vehicle.chargingColorName,
+                    climatePresetName: request.climatePresetName,
+                    climatePresetIcon: request.climatePresetIcon,
+                    startedAt: now
+                )
+                return
+            }
+
             let registration = LiveActivityRegistration(
                 pushToken: token,
                 deviceId: deviceId,
@@ -148,6 +196,397 @@ public actor LiveActivityEngine {
             lastPushToStartByVIN.removeValue(forKey: request.vin)
             logger.info("Registered Live Activity update token for VIN \(request.vin.prefix(8)) device=\(deviceId.uuidString.prefix(8)) type=\(request.activityType) token=\(token.prefix(12))...")
         }
+    }
+
+    // MARK: - Command Confirmation Loop
+
+    private func startCommandConfirmation(
+        deviceId: UUID,
+        vehicle: VehicleSummaryDTO,
+        pushToken: String,
+        pendingCommand: String,
+        restoreActivityType: String?,
+        vehicleName: String,
+        chargingColorName: String?,
+        climatePresetName: String?,
+        climatePresetIcon: String?,
+        startedAt: Date
+    ) {
+        let vin = vehicle.vehicle.vin
+        let taskKey = "\(deviceId.uuidString):\(vin)"
+        commandConfirmationTasks[taskKey]?.cancel()
+        confirmingVINs.insert(vin)
+        logger.info("Starting server command confirmation (\(pendingCommand)) for \(vin.prefix(8)) device=\(deviceId.uuidString.prefix(8)) restore=\(restoreActivityType ?? "none") token=\(pushToken.prefix(12))...")
+
+        commandConfirmationTasks[taskKey] = Task { [weak self] in
+            guard let self else { return }
+            await self.runCommandConfirmation(
+                deviceId: deviceId,
+                vehicle: vehicle,
+                pushToken: pushToken,
+                pendingCommand: pendingCommand,
+                restoreActivityType: restoreActivityType,
+                vehicleName: vehicleName,
+                chargingColorName: chargingColorName,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon,
+                startedAt: startedAt
+            )
+            await self.clearCommandConfirmation(taskKey: taskKey, vin: vin)
+        }
+    }
+
+    private func clearCommandConfirmation(taskKey: String, vin: String) {
+        commandConfirmationTasks.removeValue(forKey: taskKey)
+        let stillConfirmingVIN = commandConfirmationTasks.keys.contains { $0.hasSuffix(":\(vin)") }
+        if !stillConfirmingVIN {
+            confirmingVINs.remove(vin)
+        }
+    }
+
+    /// Polls the vehicle live until `pendingCommand` is confirmed (or fails/times out),
+    /// pushing E2EE Live Activity updates so the card stays up until the vehicle actually
+    /// reflects the requested state.
+    public func runCommandConfirmation(
+        deviceId: UUID,
+        vehicle: VehicleSummaryDTO,
+        pushToken: String,
+        pendingCommand: String,
+        restoreActivityType: String?,
+        vehicleName: String,
+        chargingColorName: String?,
+        climatePresetName: String?,
+        climatePresetIcon: String?,
+        startedAt: Date = Date(),
+        initialDelaySeconds: TimeInterval = 6,
+        retryDelaySeconds: TimeInterval = 8,
+        maxAttempts: Int = 7,
+        confirmationDisplaySeconds: TimeInterval = 4,
+        sleep: @Sendable (TimeInterval) async -> Void = { seconds in
+            if seconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            }
+        }
+    ) async {
+        let vin = vehicle.vehicle.vin
+        var latestStatus = vehicle.cachedStatus ?? Self.fallbackStatus(vin: vin)
+
+        await sleep(initialDelaySeconds)
+        if Task.isCancelled { return }
+
+        var confirmed = false
+        var terminalErrorMessage: String?
+
+        for attempt in 1...max(1, maxAttempts) {
+            if Task.isCancelled { return }
+            do {
+                let status = try await oem.fetchVehicleStatus(
+                    vin: vin,
+                    cached: false,
+                    bypassLocalTTL: true
+                )
+                latestStatus = status
+                if Self.isCommandConfirmed(pendingCommand, status: status) {
+                    confirmed = true
+                    logger.info("Command confirmation (\(pendingCommand)) succeeded for \(vin.prefix(8)) on attempt \(attempt)/\(maxAttempts)")
+                    break
+                }
+                logger.info("Command confirmation (\(pendingCommand)) pending for \(vin.prefix(8)) (attempt \(attempt)/\(maxAttempts))")
+            } catch let error as APIError where Self.isTransientCommandPollError(error) {
+                logger.info("Command confirmation (\(pendingCommand)) transient poll error for \(vin.prefix(8)) (attempt \(attempt)/\(maxAttempts)): \(error.message)")
+            } catch {
+                logger.warning("Command confirmation (\(pendingCommand)) failed for \(vin.prefix(8)): \(error)")
+                terminalErrorMessage = Self.conciseErrorMessage(error)
+                break
+            }
+
+            if attempt < maxAttempts {
+                await sleep(retryDelaySeconds)
+            }
+        }
+
+        if Task.isCancelled { return }
+
+        let now = Date()
+        let persistentType = Self.persistentActivityType(for: pendingCommand)
+        let stopsType = Self.stoppedActivityType(for: pendingCommand)
+
+        if confirmed {
+            let succeededProgress = EncryptedCommandProgressPayload(
+                kind: pendingCommand,
+                phase: "succeeded",
+                startedAt: startedAt,
+                completedAt: now
+            )
+
+            // 1. Start Charge / Start Climate: confirm and hand over to persistent adaptive polling.
+            if let persistentType {
+                let staleInterval = Self.staleIntervalSeconds(activityType: persistentType, status: latestStatus)
+                let confirmPayload = EncryptedContentStatePayload(
+                    status: latestStatus,
+                    activityType: persistentType,
+                    activityState: "running",
+                    isRefreshing: false,
+                    climatePresetName: climatePresetName,
+                    climatePresetIcon: climatePresetIcon,
+                    wakeupCount: 1,
+                    lastWakeupTime: now,
+                    vehicleName: vehicleName,
+                    chargingColorName: chargingColorName,
+                    startedAt: startedAt,
+                    commandProgress: succeededProgress
+                )
+                _ = try? await pushEncrypted(
+                    pushToken: pushToken,
+                    event: .update,
+                    payload: confirmPayload,
+                    staleDate: now.addingTimeInterval(staleInterval)
+                )
+
+                // Register persistent Live Activity so normal adaptive polling continues.
+                let registration = LiveActivityRegistration(
+                    pushToken: pushToken,
+                    deviceId: deviceId,
+                    vin: vin,
+                    accountId: vehicle.accountId,
+                    activityType: persistentType,
+                    vehicleName: vehicleName,
+                    chargingColorName: chargingColorName,
+                    climatePresetName: climatePresetName,
+                    climatePresetIcon: climatePresetIcon,
+                    startedAt: startedAt,
+                    lastPushedAt: now,
+                    lastPolledAt: now,
+                    wakeupCount: 1
+                )
+                try? await store.upsertLiveActivity(registration)
+                lastPushToStartByVIN.removeValue(forKey: vin)
+
+                await sleep(confirmationDisplaySeconds)
+                if Task.isCancelled { return }
+
+                let steadyPayload = EncryptedContentStatePayload(
+                    status: latestStatus,
+                    activityType: persistentType,
+                    activityState: "running",
+                    isRefreshing: false,
+                    climatePresetName: climatePresetName,
+                    climatePresetIcon: climatePresetIcon,
+                    wakeupCount: 1,
+                    lastWakeupTime: Date(),
+                    vehicleName: vehicleName,
+                    chargingColorName: chargingColorName,
+                    startedAt: startedAt,
+                    commandProgress: nil
+                )
+                _ = try? await pushEncrypted(
+                    pushToken: pushToken,
+                    event: .update,
+                    payload: steadyPayload,
+                    staleDate: Date().addingTimeInterval(staleInterval)
+                )
+                return
+            }
+
+            // 2. Stop Charge / Stop Climate matching a preexisting activity, OR standalone Lock/Unlock/Stop.
+            let shouldRestorePreexisting = restoreActivityType != nil
+                && restoreActivityType != "command"
+                && (stopsType == nil || restoreActivityType != stopsType)
+
+            let displayType = shouldRestorePreexisting ? (restoreActivityType ?? "command") : "command"
+            let confirmPayload = EncryptedContentStatePayload(
+                status: latestStatus,
+                activityType: displayType,
+                activityState: "running",
+                isRefreshing: false,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon,
+                wakeupCount: 1,
+                lastWakeupTime: now,
+                vehicleName: vehicleName,
+                chargingColorName: chargingColorName,
+                startedAt: startedAt,
+                commandProgress: succeededProgress
+            )
+            _ = try? await pushEncrypted(
+                pushToken: pushToken,
+                event: .update,
+                payload: confirmPayload,
+                staleDate: shouldRestorePreexisting
+                    ? now.addingTimeInterval(Self.staleIntervalSeconds(activityType: displayType, status: latestStatus))
+                    : nil
+            )
+
+            await sleep(confirmationDisplaySeconds)
+            if Task.isCancelled { return }
+
+            if shouldRestorePreexisting, let restoreType = restoreActivityType {
+                let staleInterval = Self.staleIntervalSeconds(activityType: restoreType, status: latestStatus)
+                let restoredPayload = EncryptedContentStatePayload(
+                    status: latestStatus,
+                    activityType: restoreType,
+                    activityState: "running",
+                    isRefreshing: false,
+                    climatePresetName: climatePresetName,
+                    climatePresetIcon: climatePresetIcon,
+                    wakeupCount: 1,
+                    lastWakeupTime: Date(),
+                    vehicleName: vehicleName,
+                    chargingColorName: chargingColorName,
+                    startedAt: startedAt,
+                    commandProgress: nil
+                )
+                _ = try? await pushEncrypted(
+                    pushToken: pushToken,
+                    event: .update,
+                    payload: restoredPayload,
+                    staleDate: Date().addingTimeInterval(staleInterval)
+                )
+            } else {
+                if stopsType != nil {
+                    try? await store.deleteLiveActivity(pushToken: pushToken)
+                }
+                _ = try? await pushEncrypted(
+                    pushToken: pushToken,
+                    event: .end,
+                    payload: confirmPayload,
+                    dismissalDate: Date().addingTimeInterval(8)
+                )
+            }
+            return
+        }
+
+        // Failure or confirmation timeout.
+        let detail = terminalErrorMessage ?? "Not confirmed by vehicle"
+        logger.warning("Command confirmation (\(pendingCommand)) ended without confirmation for \(vin.prefix(8)): \(detail)")
+        let failedProgress = EncryptedCommandProgressPayload(
+            kind: pendingCommand,
+            phase: "failed",
+            startedAt: startedAt,
+            completedAt: now,
+            detail: detail
+        )
+        let shouldRestore = restoreActivityType != nil && restoreActivityType != "command"
+        let displayType = shouldRestore ? (restoreActivityType ?? "command") : "command"
+        let failedPayload = EncryptedContentStatePayload(
+            status: latestStatus,
+            activityType: displayType,
+            activityState: shouldRestore ? "running" : "failed",
+            isRefreshing: false,
+            climatePresetName: climatePresetName,
+            climatePresetIcon: climatePresetIcon,
+            wakeupCount: 1,
+            lastWakeupTime: now,
+            vehicleName: vehicleName,
+            chargingColorName: chargingColorName,
+            startedAt: startedAt,
+            commandProgress: failedProgress
+        )
+        _ = try? await pushEncrypted(
+            pushToken: pushToken,
+            event: .update,
+            payload: failedPayload
+        )
+        await sleep(confirmationDisplaySeconds)
+        if Task.isCancelled { return }
+
+        if shouldRestore, let restoreType = restoreActivityType {
+            let staleInterval = Self.staleIntervalSeconds(activityType: restoreType, status: latestStatus)
+            let restoredPayload = EncryptedContentStatePayload(
+                status: latestStatus,
+                activityType: restoreType,
+                activityState: "running",
+                isRefreshing: false,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon,
+                wakeupCount: 1,
+                lastWakeupTime: Date(),
+                vehicleName: vehicleName,
+                chargingColorName: chargingColorName,
+                startedAt: startedAt,
+                commandProgress: nil
+            )
+            _ = try? await pushEncrypted(
+                pushToken: pushToken,
+                event: .update,
+                payload: restoredPayload,
+                staleDate: Date().addingTimeInterval(staleInterval)
+            )
+        } else {
+            _ = try? await pushEncrypted(
+                pushToken: pushToken,
+                event: .end,
+                payload: failedPayload,
+                dismissalDate: Date().addingTimeInterval(12)
+            )
+        }
+    }
+
+    public static func isCommandConfirmed(_ command: String, status: VehicleStatus) -> Bool {
+        switch command {
+        case "lock":
+            return status.lockStatus == .locked
+        case "unlock":
+            return status.lockStatus == .unlocked
+        case "startCharge":
+            return status.evStatus?.charging == true
+        case "stopCharge":
+            return status.evStatus?.charging == false
+        case "startClimate":
+            return status.climateStatus.airControlOn
+        case "stopClimate":
+            return !status.climateStatus.airControlOn
+        default:
+            return false
+        }
+    }
+
+    private static func persistentActivityType(for command: String) -> String? {
+        switch command {
+        case "startCharge": return "charging"
+        case "startClimate": return "climate"
+        default: return nil
+        }
+    }
+
+    private static func stoppedActivityType(for command: String) -> String? {
+        switch command {
+        case "stopCharge": return "charging"
+        case "stopClimate": return "climate"
+        default: return nil
+        }
+    }
+
+    private static func isTransientCommandPollError(_ error: APIError) -> Bool {
+        switch error.errorType {
+        case .serverError, .concurrentRequest:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func conciseErrorMessage(_ error: Error) -> String {
+        let raw = (error as? APIError)?.message ?? error.localizedDescription
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Command failed" }
+        if trimmed.count <= 64 { return trimmed }
+        return String(trimmed.prefix(61)) + "…"
+    }
+
+    private static func fallbackStatus(vin: String) -> VehicleStatus {
+        VehicleStatus(
+            vin: vin,
+            evStatus: nil,
+            location: .init(latitude: 0, longitude: 0),
+            lockStatus: .unknown,
+            climateStatus: .init(
+                defrostOn: false,
+                airControlOn: false,
+                steeringWheelHeatingOn: false,
+                temperature: Temperature(value: 72, units: .fahrenheit)
+            )
+        )
     }
 
     public func unregisterToken(_ pushToken: String) async throws {
@@ -172,6 +611,11 @@ public actor LiveActivityEngine {
         var removedInvalid = 0
 
         for reg in registrations {
+            // Leave cards currently confirming a command alone until confirmation finishes.
+            if confirmingVINs.contains(reg.vin) {
+                skipped += 1
+                continue
+            }
             // Expire registrations older than 8 hours (ActivityKit maximum)
             if now.timeIntervalSince(reg.startedAt) >= 8 * 3600 {
                 try? await store.deleteLiveActivity(pushToken: reg.pushToken)
@@ -270,9 +714,10 @@ public actor LiveActivityEngine {
         }
 
         // Phase 2: Auto-detect charging start on idle EVs and send push-to-start
-        // Skip any VIN that already has an active Live Activity (charging, climate, or debug)
-        // so starting climate while plugged in doesn't trigger a duplicate charging card.
-        let activeActivityVINs = Set(registrations.map(\.vin))
+        // Skip any VIN that already has an active Live Activity (charging, climate, debug,
+        // or in-flight command confirmation) so starting climate or locking while plugged in
+        // doesn't trigger a duplicate charging card.
+        let activeActivityVINs = Set(registrations.map(\.vin)).union(confirmingVINs)
         let autoStarted = await pollIdleEVsForChargeStart(now: now, activeChargingVINs: activeActivityVINs)
 
         return LiveActivityTickSummary(

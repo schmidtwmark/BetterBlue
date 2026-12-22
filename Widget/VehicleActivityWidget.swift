@@ -787,7 +787,7 @@ struct DynamicIslandExpandedContentView: View {
             if progress.kind == .startCharge, state.status.evStatus?.charging != true {
                 return "Waiting for vehicle status…"
             }
-            return "Command accepted by \(vehicleDisplayName)"
+            return "Confirmed by \(vehicleDisplayName)"
         case .failed:
             return "Could not reach \(vehicleDisplayName)"
         }
@@ -1026,7 +1026,7 @@ struct VehicleActivityContentView: View {
             if progress.kind == .startCharge, state.status.evStatus?.charging != true {
                 return "Waiting for vehicle status…"
             }
-            return "Command accepted by \(vehicleDisplayName)"
+            return "Confirmed by \(vehicleDisplayName)"
         case .failed:
             return "Could not reach \(vehicleDisplayName)"
         }

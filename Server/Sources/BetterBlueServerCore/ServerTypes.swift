@@ -390,6 +390,12 @@ public struct LiveActivityTokenRegisterRequest: Codable, Sendable {
     public let chargingColorName: String?
     public let climatePresetName: String?
     public let climatePresetIcon: String?
+    /// Optional in-flight command for the server to confirm via live vehicle polling
+    /// ("lock" | "unlock" | "startCharge" | "stopCharge" | "startClimate" | "stopClimate").
+    public let pendingCommand: String?
+    /// Preexisting Live Activity type ("charging" | "climate" | "debug") when the command
+    /// was overlaid onto an already-running card so the server restores it after confirmation.
+    public let restoreActivityType: String?
 
     public init(
         vin: String,
@@ -399,7 +405,9 @@ public struct LiveActivityTokenRegisterRequest: Codable, Sendable {
         vehicleName: String? = nil,
         chargingColorName: String? = nil,
         climatePresetName: String? = nil,
-        climatePresetIcon: String? = nil
+        climatePresetIcon: String? = nil,
+        pendingCommand: String? = nil,
+        restoreActivityType: String? = nil
     ) {
         self.vin = vin
         self.activityType = activityType
@@ -409,6 +417,8 @@ public struct LiveActivityTokenRegisterRequest: Codable, Sendable {
         self.chargingColorName = chargingColorName
         self.climatePresetName = climatePresetName
         self.climatePresetIcon = climatePresetIcon
+        self.pendingCommand = pendingCommand
+        self.restoreActivityType = restoreActivityType
     }
 }
 

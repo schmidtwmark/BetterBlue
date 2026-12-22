@@ -462,13 +462,14 @@ private func performVehicleActionWithPreset(
 }
 
 /// Runs a vehicle command while driving a progress Live Activity (Lock Screen
-/// and Dynamic Island) from start through success/failure.
+/// and Dynamic Island) until the server/vehicle confirms the change (or errors).
+/// Returns `true` when a Live Activity is actively tracking or confirmed the command.
 @MainActor
 private func performCommandWithLiveActivity(
     vin: String,
     kind: LiveActivityCommandKind,
     action: @escaping @MainActor (BBVehicle, BBAccount, ModelContext) async throws -> Void
-) async throws {
+) async throws -> Bool {
     let modelContainer = try sharedBackgroundModelContainer()
     let context = ModelContext(modelContainer)
     let (vehicle, account) = try resolveVehicle(vin: vin, in: context)
@@ -476,11 +477,29 @@ private func performCommandWithLiveActivity(
     let session = await LiveActivityManager.shared.beginCommandProgress(for: vehicle, kind: kind)
     do {
         try await action(vehicle, account, context)
-        await LiveActivityManager.shared.finishCommandProgress(session, result: .success(()))
     } catch {
         await LiveActivityManager.shared.finishCommandProgress(session, result: .failure(error))
         throw error
     }
+
+    // Self-hosted server path: hand off live confirmation polling to BetterBlueServer
+    // so the Live Activity stays up until the vehicle actually confirms the state change.
+    if await LiveActivityManager.shared.handOffCommandConfirmationToServer(session) {
+        return true
+    }
+
+    // Direct mode (or fallback if no pushToken): poll directly inside the intent
+    // before resolving the Live Activity so it stays up until confirmed or timed out.
+    if let session {
+        await confirmCommandDirectlyInIntent(
+            session: session,
+            vehicle: vehicle,
+            kind: kind,
+            modelContext: context
+        )
+        return true
+    }
+    return false
 }
 
 @MainActor
@@ -490,7 +509,7 @@ private func performPresetCommandWithLiveActivity(
     presetName: String,
     presetIcon: String,
     action: @escaping @MainActor (BBVehicle, ClimatePreset?, BBAccount, ModelContext) async throws -> Void
-) async throws {
+) async throws -> Bool {
     let modelContainer = try sharedBackgroundModelContainer()
     let context = ModelContext(modelContainer)
 
@@ -517,10 +536,57 @@ private func performPresetCommandWithLiveActivity(
     )
     do {
         try await action(vehicle, matchedPreset, account, context)
-        await LiveActivityManager.shared.finishCommandProgress(session, result: .success(()))
     } catch {
         await LiveActivityManager.shared.finishCommandProgress(session, result: .failure(error))
         throw error
+    }
+
+    if await LiveActivityManager.shared.handOffCommandConfirmationToServer(session) {
+        return true
+    }
+
+    if let session {
+        await confirmCommandDirectlyInIntent(
+            session: session,
+            vehicle: vehicle,
+            kind: .startClimate,
+            modelContext: context
+        )
+        return true
+    }
+    return false
+}
+
+@MainActor
+private func confirmCommandDirectlyInIntent(
+    session: LiveActivityManager.CommandProgressSession,
+    vehicle: BBVehicle,
+    kind: LiveActivityCommandKind,
+    modelContext: ModelContext
+) async {
+    await LiveActivityManager.shared.updateCommandProgressDetail(session, detail: "Confirming with vehicle…")
+    do {
+        try await vehicle.waitForStatusChange(
+            modelContext: modelContext,
+            condition: { status in
+                switch kind {
+                case .lock: return status.lockStatus == .locked
+                case .unlock: return status.lockStatus == .unlocked
+                case .startCharge: return status.evStatus?.charging == true
+                case .stopCharge: return status.evStatus?.charging == false
+                case .startClimate: return status.climateStatus.airControlOn
+                case .stopClimate: return !status.climateStatus.airControlOn
+                }
+            },
+            maxAttempts: 4,
+            initialDelaySeconds: 5,
+            retryDelaySeconds: 6
+        )
+        try? modelContext.save()
+        WidgetCenter.shared.reloadAllTimelines()
+        await LiveActivityManager.shared.finishCommandProgress(session, result: .success(()))
+    } catch {
+        await LiveActivityManager.shared.finishCommandProgress(session, result: .failure(error))
     }
 }
 
@@ -597,8 +663,9 @@ struct LockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent 
         }
         WidgetCenter.shared.reloadAllTimelines()
 
+        let hasLiveActivity: Bool
         do {
-            try await performCommandWithLiveActivity(vin: targetVin, kind: .lock) { bbVehicle, account, context in
+            hasLiveActivity = try await performCommandWithLiveActivity(vin: targetVin, kind: .lock) { bbVehicle, account, context in
                 try await account.lockVehicle(bbVehicle, modelContext: context)
             }
         } catch {
@@ -607,7 +674,9 @@ struct LockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent 
             throw error
         }
 
-        await sendNotification(title: "Lock Request Sent", body: "Command sent to \(vehicleName)")
+        if !hasLiveActivity {
+            await sendNotification(title: "Lock Request Sent", body: "Command sent to \(vehicleName)")
+        }
 
         WidgetCenter.shared.reloadAllTimelines()
         return .result(dialog: "Lock request sent to \(vehicleName)")
@@ -639,8 +708,9 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityInten
         }
         WidgetCenter.shared.reloadAllTimelines()
 
+        let hasLiveActivity: Bool
         do {
-            try await performCommandWithLiveActivity(vin: targetVin, kind: .unlock) { bbVehicle, account, context in
+            hasLiveActivity = try await performCommandWithLiveActivity(vin: targetVin, kind: .unlock) { bbVehicle, account, context in
                 try await account.unlockVehicle(bbVehicle, modelContext: context)
             }
         } catch {
@@ -649,7 +719,9 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityInten
             throw error
         }
 
-        await sendNotification(title: "Unlock Request Sent", body: "Command sent to \(vehicleName)")
+        if !hasLiveActivity {
+            await sendNotification(title: "Unlock Request Sent", body: "Command sent to \(vehicleName)")
+        }
 
         WidgetCenter.shared.reloadAllTimelines()
         return .result(dialog: "Unlock request sent to \(vehicleName)")
@@ -681,8 +753,9 @@ struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent
         }
         WidgetCenter.shared.reloadAllTimelines()
 
+        let hasLiveActivity: Bool
         do {
-            try await performPresetCommandWithLiveActivity(
+            hasLiveActivity = try await performPresetCommandWithLiveActivity(
                 presetId: presetId,
                 fallbackVin: targetVin,
                 presetName: presetName,
@@ -702,7 +775,9 @@ struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent
             throw error
         }
 
-        await sendNotification(title: "Climate Start Request Sent", body: "Command sent to \(preset.vehicleName)")
+        if !hasLiveActivity {
+            await sendNotification(title: "Climate Start Request Sent", body: "Command sent to \(preset.vehicleName)")
+        }
 
         WidgetCenter.shared.reloadAllTimelines()
         return .result(dialog: "Climate start request sent to \(preset.vehicleName)")
@@ -734,8 +809,9 @@ struct StopClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent 
         }
         WidgetCenter.shared.reloadAllTimelines()
 
+        let hasLiveActivity: Bool
         do {
-            try await performCommandWithLiveActivity(vin: targetVin, kind: .stopClimate) { bbVehicle, account, context in
+            hasLiveActivity = try await performCommandWithLiveActivity(vin: targetVin, kind: .stopClimate) { bbVehicle, account, context in
                 try await account.stopClimate(bbVehicle, modelContext: context)
             }
         } catch {
@@ -744,7 +820,9 @@ struct StopClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent 
             throw error
         }
 
-        await sendNotification(title: "Climate Stop Request Sent", body: "Command sent to \(vehicleName)")
+        if !hasLiveActivity {
+            await sendNotification(title: "Climate Stop Request Sent", body: "Command sent to \(vehicleName)")
+        }
 
         WidgetCenter.shared.reloadAllTimelines()
         return .result(dialog: "Climate stop request sent to \(vehicleName)")
@@ -776,8 +854,9 @@ struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent 
         }
         WidgetCenter.shared.reloadAllTimelines()
 
+        let hasLiveActivity: Bool
         do {
-            try await performCommandWithLiveActivity(vin: targetVin, kind: .startCharge) { bbVehicle, account, context in
+            hasLiveActivity = try await performCommandWithLiveActivity(vin: targetVin, kind: .startCharge) { bbVehicle, account, context in
                 try await account.startCharge(bbVehicle, modelContext: context)
             }
         } catch {
@@ -786,7 +865,9 @@ struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent 
             throw error
         }
 
-        await sendNotification(title: "Charge Start Request Sent", body: "Command sent to \(vehicleName)")
+        if !hasLiveActivity {
+            await sendNotification(title: "Charge Start Request Sent", body: "Command sent to \(vehicleName)")
+        }
 
         WidgetCenter.shared.reloadAllTimelines()
         return .result(dialog: "Charge start request sent to \(vehicleName)")
@@ -818,8 +899,9 @@ struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
         }
         WidgetCenter.shared.reloadAllTimelines()
 
+        let hasLiveActivity: Bool
         do {
-            try await performCommandWithLiveActivity(vin: targetVin, kind: .stopCharge) { bbVehicle, account, context in
+            hasLiveActivity = try await performCommandWithLiveActivity(vin: targetVin, kind: .stopCharge) { bbVehicle, account, context in
                 try await account.stopCharge(bbVehicle, modelContext: context)
             }
         } catch {
@@ -828,7 +910,9 @@ struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
             throw error
         }
 
-        await sendNotification(title: "Charge Stop Request Sent", body: "Command sent to \(vehicleName)")
+        if !hasLiveActivity {
+            await sendNotification(title: "Charge Stop Request Sent", body: "Command sent to \(vehicleName)")
+        }
 
         WidgetCenter.shared.reloadAllTimelines()
         return .result(dialog: "Charge stop request sent to \(vehicleName)")

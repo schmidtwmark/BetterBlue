@@ -496,6 +496,32 @@ struct SelfHostedLiveActivityTokenRequest: Codable, Sendable {
     let chargingColorName: String?
     let climatePresetName: String?
     let climatePresetIcon: String?
+    let pendingCommand: String?
+    let restoreActivityType: String?
+
+    init(
+        vin: String,
+        activityType: String,
+        pushToken: String?,
+        pushToStartToken: String?,
+        vehicleName: String?,
+        chargingColorName: String?,
+        climatePresetName: String?,
+        climatePresetIcon: String?,
+        pendingCommand: String? = nil,
+        restoreActivityType: String? = nil
+    ) {
+        self.vin = vin
+        self.activityType = activityType
+        self.pushToken = pushToken
+        self.pushToStartToken = pushToStartToken
+        self.vehicleName = vehicleName
+        self.chargingColorName = chargingColorName
+        self.climatePresetName = climatePresetName
+        self.climatePresetIcon = climatePresetIcon
+        self.pendingCommand = pendingCommand
+        self.restoreActivityType = restoreActivityType
+    }
 }
 
 struct SelfHostedLiveActivityUnregisterRequest: Codable, Sendable {

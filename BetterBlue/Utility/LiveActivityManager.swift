@@ -867,7 +867,7 @@ final class LiveActivityManager {
             chargingColorName: vehicle.chargingColorName
         )
 
-        let needsPushToken = (kind.transitionsToPersistentActivityType != nil) && (selfHostedServerURL != nil)
+        let needsPushToken = (selfHostedServerURL != nil)
         do {
             let activity = try Activity.request(
                 attributes: attributes,
@@ -949,6 +949,124 @@ final class LiveActivityManager {
         state.commandProgress = progress
         nonisolated(unsafe) let liveActivity = activity
         await liveActivity.update(ActivityContent(state: state, staleDate: liveActivity.content.staleDate))
+        #endif
+    }
+
+    /// Hands off post-command vehicle confirmation to the user's self-hosted
+    /// `BetterBlueServer` so the Live Activity stays alive until the vehicle actually
+    /// confirms the requested state (even after a short-lived Widget or Siri intent exits).
+    /// Returns `true` when the server accepted the handoff; `false` if not self-hosted or
+    /// no ActivityKit push token was available (caller should fall back to local polling).
+    func handOffCommandConfirmationToServer(_ session: CommandProgressSession?) async -> Bool {
+        #if canImport(ActivityKit)
+        guard let session,
+              let serverURL = session.selfHostedServerURL,
+              SelfHostedConfig.isPaired(serverURL: serverURL) else {
+            return false
+        }
+
+        var targetActivity: Activity<VehicleActivityAttributes>? = {
+            if let id = session.activityId {
+                return Activity<VehicleActivityAttributes>.activities.first { $0.id == id && Self.isLive($0) }
+            }
+            return Self.activity(forVIN: session.vin, vehicleId: session.vehicleId)
+        }()
+
+        if targetActivity == nil, let pushTask = session.pushStartTask {
+            let resolvedId: String? = await withTaskGroup(of: String?.self) { group in
+                group.addTask { await pushTask.value }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(2.5))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            if let resolvedId {
+                targetActivity = Activity<VehicleActivityAttributes>.activities.first {
+                    $0.id == resolvedId && Self.isLive($0)
+                }
+            }
+            if targetActivity == nil {
+                targetActivity = Self.activity(forVIN: session.vin, vehicleId: session.vehicleId)
+            }
+        }
+        session.pushStartTask?.cancel()
+
+        guard let activity = targetActivity else { return false }
+        nonisolated(unsafe) let observed = activity
+
+        // Update the local card immediately while grabbing the push token.
+        var state = observed.content.state.resolved()
+        if var progress = state.commandProgress, progress.phase == .inProgress {
+            progress.detail = "Confirming with vehicle…"
+            state.commandProgress = progress
+            await observed.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(5 * 60)))
+        }
+
+        let tokenData: Data?
+        if let existing = observed.pushToken {
+            tokenData = existing
+        } else {
+            tokenData = await withTaskGroup(of: Data?.self) { group in
+                group.addTask {
+                    for await data in observed.pushTokenUpdates {
+                        return data
+                    }
+                    return nil
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(2.5))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+        }
+
+        guard let tokenData else {
+            AppLogger.liveActivity.warning(
+                "No ActivityKit pushToken available for command confirmation handoff (\(session.kind.rawValue, privacy: .public)); falling back to local polling"
+            )
+            return false
+        }
+
+        let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+        let restoreType: String? = (session.hadPreexistingActivity && session.preexistingActivityType != .command)
+            ? session.preexistingActivityType?.rawValue
+            : nil
+        let activityTypeStr = session.kind.transitionsToPersistentActivityType?.rawValue ?? "command"
+
+        do {
+            try await SelfHostedClient.registerLiveActivityTokens(
+                serverURL: serverURL,
+                SelfHostedLiveActivityTokenRequest(
+                    vin: session.vin,
+                    activityType: activityTypeStr,
+                    pushToken: hex,
+                    pushToStartToken: currentPushToStartToken(),
+                    vehicleName: session.vehicle.displayName,
+                    chargingColorName: session.vehicle.chargingColorName,
+                    climatePresetName: session.climatePresetName,
+                    climatePresetIcon: session.climatePresetIcon,
+                    pendingCommand: session.kind.rawValue,
+                    restoreActivityType: restoreType
+                )
+            )
+            AppLogger.liveActivity.info(
+                "Handed off command confirmation (\(session.kind.rawValue, privacy: .public)) for \(session.vin.prefix(8), privacy: .public) to \(SelfHostedConfig.displayHost(for: serverURL), privacy: .public)"
+            )
+            return true
+        } catch {
+            AppLogger.liveActivity.error(
+                "Failed handing off command confirmation for \(session.vin.prefix(8), privacy: .public): \(error)"
+            )
+            return false
+        }
+        #else
+        return false
         #endif
     }
 
@@ -1328,9 +1446,10 @@ final class LiveActivityManager {
                 await activity.update(ActivityContent(state: contentState, staleDate: Self.staleDate(for: status)))
             }
             let selfHostedServerURL = vehicle.account?.activeSelfHostedServerURL
+            let hasInFlightCommand = contentState.commandProgress?.phase == .inProgress
             if let selfHostedServerURL {
                 let existingType = registeredSelfHostedTokens[activity.id]?.activityType
-                if selfHostedTokenTasks[activity.id] == nil || existingType != type {
+                if !hasInFlightCommand && (selfHostedTokenTasks[activity.id] == nil || existingType != type) {
                     observeSelfHostedPushToken(
                         for: activity,
                         serverURL: selfHostedServerURL,
@@ -2229,7 +2348,7 @@ public struct LiveActivityCommandProgress: Codable, Hashable, Sendable {
     public func isExpired(at now: Date = Date()) -> Bool {
         switch phase {
         case .inProgress:
-            return now.timeIntervalSince(startedAt) > 45
+            return now.timeIntervalSince(startedAt) > 75
         case .succeeded, .failed:
             return now.timeIntervalSince(completedAt ?? startedAt) > 15
         }
