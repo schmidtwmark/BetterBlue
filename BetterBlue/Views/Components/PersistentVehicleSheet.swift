@@ -1616,12 +1616,17 @@ struct PersistentVehicleSheet: View {
             lockStatusText = nil
         }
         let context = modelContext
+        let progressSession = await LiveActivityManager.shared.beginCommandProgress(
+            for: bbVehicle,
+            kind: targetLocked ? .lock : .unlock
+        )
         do {
             if targetLocked {
                 try await account.lockVehicle(bbVehicle, modelContext: context)
             } else {
                 try await account.unlockVehicle(bbVehicle, modelContext: context)
             }
+            await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
             let target: VehicleStatus.LockStatus = targetLocked ? .locked : .unlocked
             try await bbVehicle.waitForStatusChange(
                 modelContext: context,
@@ -1632,7 +1637,9 @@ struct PersistentVehicleSheet: View {
             )
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
+            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
         } catch {
+            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
             handleError(error, action: targetLocked ? "Lock \(bbVehicle.displayName)" : "Unlock \(bbVehicle.displayName)")
         }
     }
@@ -1649,6 +1656,10 @@ struct PersistentVehicleSheet: View {
             chargingStatusText = nil
         }
         let context = modelContext
+        let progressSession = await LiveActivityManager.shared.beginCommandProgress(
+            for: bbVehicle,
+            kind: start ? .startCharge : .stopCharge
+        )
         do {
             if start {
                 try await account.startCharge(bbVehicle, modelContext: context)
@@ -1660,6 +1671,7 @@ struct PersistentVehicleSheet: View {
                     for: bbVehicle, modelContext: context, cached: false
                 )
             }
+            await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
             // Charging state propagates slowest through the backends —
             // give it a longer window.
             try await bbVehicle.waitForStatusChange(
@@ -1673,7 +1685,9 @@ struct PersistentVehicleSheet: View {
             )
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
+            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
         } catch {
+            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
             handleError(error, action: start ? "Start Charging \(bbVehicle.displayName)" : "Stop Charging \(bbVehicle.displayName)")
         }
     }

@@ -27,12 +27,13 @@ extension LiveActivityType: AppEnum {
             .climate: DisplayRepresentation(title: "Climate"),
             .charging: DisplayRepresentation(title: "Charging"),
             .debug: DisplayRepresentation(title: "Debug"),
+            .command: DisplayRepresentation(title: "Command"),
             .none: DisplayRepresentation(title: "None")
         ]
     }
 
     public static var allCases: [LiveActivityType] {
-        [.climate, .charging, .debug, .none]
+        [.climate, .charging, .debug, .command, .none]
     }
 }
 
@@ -90,6 +91,8 @@ struct StopLiveActivityIntent: LiveActivityIntent {
                 BBLogger.info(.intent, "StopLiveActivityIntent: Stopping debug activity...")
                 bbVehicle.debugLiveActivity = false
                 try context.save()
+            case .command:
+                BBLogger.info(.intent, "StopLiveActivityIntent: Dismissing transient command activity...")
             case .none:
                 BBLogger.warning(.intent, "StopLiveActivityIntent: Activity type is .none, nothing to stop")
             }
@@ -106,6 +109,7 @@ struct StopLiveActivityIntent: LiveActivityIntent {
             case .climate: actionName = "Climate"
             case .charging: actionName = "Charging"
             case .debug: actionName = "Debug"
+            case .command: actionName = "Command"
             case .none: actionName = "Activity"
             }
             await sendNotification(title: "\(actionName) Stop Sent", body: "Command sent to \(bbVehicle.displayName)")
@@ -457,6 +461,69 @@ private func performVehicleActionWithPreset(
     try await action(vehicle, nil, account, context)
 }
 
+/// Runs a vehicle command while driving a progress Live Activity (Lock Screen
+/// and Dynamic Island) from start through success/failure.
+@MainActor
+private func performCommandWithLiveActivity(
+    vin: String,
+    kind: LiveActivityCommandKind,
+    action: @escaping @MainActor (BBVehicle, BBAccount, ModelContext) async throws -> Void
+) async throws {
+    let modelContainer = try sharedBackgroundModelContainer()
+    let context = ModelContext(modelContainer)
+    let (vehicle, account) = try resolveVehicle(vin: vin, in: context)
+
+    let session = await LiveActivityManager.shared.beginCommandProgress(for: vehicle, kind: kind)
+    do {
+        try await action(vehicle, account, context)
+        await LiveActivityManager.shared.finishCommandProgress(session, result: .success(()))
+    } catch {
+        await LiveActivityManager.shared.finishCommandProgress(session, result: .failure(error))
+        throw error
+    }
+}
+
+@MainActor
+private func performPresetCommandWithLiveActivity(
+    presetId: UUID,
+    fallbackVin vin: String,
+    presetName: String,
+    presetIcon: String,
+    action: @escaping @MainActor (BBVehicle, ClimatePreset?, BBAccount, ModelContext) async throws -> Void
+) async throws {
+    let modelContainer = try sharedBackgroundModelContainer()
+    let context = ModelContext(modelContainer)
+
+    let descriptor = FetchDescriptor<ClimatePreset>(predicate: #Predicate { $0.id == presetId })
+    let vehicle: BBVehicle
+    let account: BBAccount
+    let matchedPreset: ClimatePreset?
+    if let preset = try context.fetch(descriptor).first,
+       let presetVehicle = preset.vehicle,
+       let presetAccount = presetVehicle.account {
+        vehicle = presetVehicle
+        account = presetAccount
+        matchedPreset = preset
+    } else {
+        (vehicle, account) = try resolveVehicle(vin: vin, in: context)
+        matchedPreset = nil
+    }
+
+    let session = await LiveActivityManager.shared.beginCommandProgress(
+        for: vehicle,
+        kind: .startClimate,
+        climatePresetName: presetName,
+        climatePresetIcon: presetIcon
+    )
+    do {
+        try await action(vehicle, matchedPreset, account, context)
+        await LiveActivityManager.shared.finishCommandProgress(session, result: .success(()))
+    } catch {
+        await LiveActivityManager.shared.finishCommandProgress(session, result: .failure(error))
+        throw error
+    }
+}
+
 public func refreshWidgets() {
     WidgetCenter.shared.reloadAllTimelines()
 }
@@ -502,7 +569,7 @@ private func sendNotification(title: String, body: String) async {
 
 // MARK: - Control Center Configuration Intents
 
-struct LockVehicleControlIntent: ControlConfigurationIntent {
+struct LockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Lock Vehicle"
     static let description = IntentDescription("Lock your vehicle")
     static let openAppWhenRun: Bool = false
@@ -531,7 +598,7 @@ struct LockVehicleControlIntent: ControlConfigurationIntent {
         WidgetCenter.shared.reloadAllTimelines()
 
         do {
-            try await performVehicleActionWithVin(targetVin) { bbVehicle, account, context in
+            try await performCommandWithLiveActivity(vin: targetVin, kind: .lock) { bbVehicle, account, context in
                 try await account.lockVehicle(bbVehicle, modelContext: context)
             }
         } catch {
@@ -547,7 +614,7 @@ struct LockVehicleControlIntent: ControlConfigurationIntent {
     }
 }
 
-struct UnlockVehicleControlIntent: ControlConfigurationIntent {
+struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Unlock Vehicle"
     static let description = IntentDescription("Unlock your vehicle")
     static let openAppWhenRun: Bool = false
@@ -573,7 +640,7 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent {
         WidgetCenter.shared.reloadAllTimelines()
 
         do {
-            try await performVehicleActionWithVin(targetVin) { bbVehicle, account, context in
+            try await performCommandWithLiveActivity(vin: targetVin, kind: .unlock) { bbVehicle, account, context in
                 try await account.unlockVehicle(bbVehicle, modelContext: context)
             }
         } catch {
@@ -589,7 +656,7 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent {
     }
 }
 
-struct StartClimateControlIntent: ControlConfigurationIntent {
+struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Start Climate Control"
     static let description = IntentDescription("Start climate control for your vehicle")
     static let openAppWhenRun: Bool = false
@@ -615,7 +682,12 @@ struct StartClimateControlIntent: ControlConfigurationIntent {
         WidgetCenter.shared.reloadAllTimelines()
 
         do {
-            try await performVehicleActionWithPreset(presetId, fallbackVin: targetVin) { bbVehicle, climatePreset, account, context in
+            try await performPresetCommandWithLiveActivity(
+                presetId: presetId,
+                fallbackVin: targetVin,
+                presetName: presetName,
+                presetIcon: presetIcon
+            ) { bbVehicle, climatePreset, account, context in
                 try await account.startClimate(
                     bbVehicle,
                     options: climatePreset?.climateOptions,
@@ -637,7 +709,7 @@ struct StartClimateControlIntent: ControlConfigurationIntent {
     }
 }
 
-struct StopClimateControlIntent: ControlConfigurationIntent {
+struct StopClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Climate Control"
     static let description = IntentDescription("Stop climate control for your vehicle")
     static let openAppWhenRun: Bool = false
@@ -663,7 +735,7 @@ struct StopClimateControlIntent: ControlConfigurationIntent {
         WidgetCenter.shared.reloadAllTimelines()
 
         do {
-            try await performVehicleActionWithVin(targetVin) { bbVehicle, account, context in
+            try await performCommandWithLiveActivity(vin: targetVin, kind: .stopClimate) { bbVehicle, account, context in
                 try await account.stopClimate(bbVehicle, modelContext: context)
             }
         } catch {
@@ -679,7 +751,7 @@ struct StopClimateControlIntent: ControlConfigurationIntent {
     }
 }
 
-struct StartChargeControlIntent: ControlConfigurationIntent {
+struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Start Charging"
     static let description = IntentDescription("Start charging for your vehicle")
     static let openAppWhenRun: Bool = false
@@ -705,7 +777,7 @@ struct StartChargeControlIntent: ControlConfigurationIntent {
         WidgetCenter.shared.reloadAllTimelines()
 
         do {
-            try await performVehicleActionWithVin(targetVin) { bbVehicle, account, context in
+            try await performCommandWithLiveActivity(vin: targetVin, kind: .startCharge) { bbVehicle, account, context in
                 try await account.startCharge(bbVehicle, modelContext: context)
             }
         } catch {
@@ -721,7 +793,7 @@ struct StartChargeControlIntent: ControlConfigurationIntent {
     }
 }
 
-struct StopChargeControlIntent: ControlConfigurationIntent {
+struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Charging"
     static let description = IntentDescription("Stop charging for your vehicle")
     static let openAppWhenRun: Bool = false
@@ -747,7 +819,7 @@ struct StopChargeControlIntent: ControlConfigurationIntent {
         WidgetCenter.shared.reloadAllTimelines()
 
         do {
-            try await performVehicleActionWithVin(targetVin) { bbVehicle, account, context in
+            try await performCommandWithLiveActivity(vin: targetVin, kind: .stopCharge) { bbVehicle, account, context in
                 try await account.stopCharge(bbVehicle, modelContext: context)
             }
         } catch {

@@ -184,12 +184,14 @@ final class LiveActivityManager {
         let id: UUID
         let vin: String
         let displayName: String
+        let startClimateColorName: String?
         let chargingColorName: String?
 
         @MainActor init(_ vehicle: BBVehicle) {
             id = vehicle.id
             vin = vehicle.vin
             displayName = vehicle.displayName
+            startClimateColorName = vehicle.startClimateColorName
             chargingColorName = vehicle.chargingColorName
         }
     }
@@ -227,6 +229,7 @@ final class LiveActivityManager {
         // hasn't been filled in yet has neither VIN; its vehicle id finds it.
         let targets = Activity<VehicleActivityAttributes>.activities
             .filter(Self.isLive)
+            .filter { $0.content.state.resolved().activityType != .command }
             .map { activity in
                 (
                     vin: activity.attributes.vin.isEmpty ? activity.content.state.resolved().status.vin : activity.attributes.vin,
@@ -329,6 +332,7 @@ final class LiveActivityManager {
             return status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true
         case .climate: return status.climateStatus.airControlOn
         case .debug: return true // manually controlled; never auto-end
+        case .command: return false // transient; managed by beginCommandProgress/finishCommandProgress
         case .none: return false
         }
     }
@@ -536,9 +540,19 @@ final class LiveActivityManager {
             return
         }
 
+        let existingActivity = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id)
+        let existingState = existingActivity?.content.state.resolved()
+        let existingType = existingState?.activityType
+
+        // Don't interrupt an active transient command progress card (e.g. Lock/Unlock
+        // from Siri/Widgets) while the command is still in flight.
+        if existingType == .command,
+           let progress = existingState?.commandProgress,
+           !progress.isExpired() {
+            return
+        }
+
         var type: LiveActivityType = .none
-        let existingType = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id)?
-            .content.state.resolved().activityType
         let isPendingClimateCommand = existingType == .climate && commandPollTasksByVIN[vehicle.vin] != nil
 
         if vehicle.debugLiveActivity {
@@ -576,6 +590,10 @@ final class LiveActivityManager {
         var updatedState = existingActivity.content.state.resolved()
         updatedState.status = status
         updatedState.isRefreshing = false
+        if let progress = updatedState.commandProgress,
+           progress.phase != .inProgress || progress.isExpired() {
+            updatedState.commandProgress = nil
+        }
         if incrementWakeup {
             updatedState.wakeupCount += 1
             updatedState.lastWakeupTime = Date()
@@ -742,6 +760,482 @@ final class LiveActivityManager {
         )
     }
 
+    private func fallbackStatus(for vehicle: BBVehicle) -> VehicleStatus {
+        VehicleStatus(
+            vin: vehicle.vin,
+            gasRange: vehicle.gasRange,
+            evStatus: vehicle.evStatus,
+            location: vehicle.location ?? .init(latitude: 0, longitude: 0),
+            lockStatus: vehicle.lockStatus ?? .unknown,
+            climateStatus: vehicle.climateStatus ?? .init(
+                defrostOn: false,
+                airControlOn: false,
+                steeringWheelHeatingOn: false,
+                temperature: Temperature(value: 72, units: .fahrenheit)
+            ),
+            odometer: vehicle.odometer,
+            syncDate: vehicle.syncDate
+        )
+    }
+
+    // MARK: - Command Progress Live Activities (Siri / Widgets / Control Center)
+
+    /// Tracks an in-flight vehicle command's Live Activity lifecycle so callers
+    /// can show immediate progress before the API call returns and transition
+    /// cleanly to success, failure, or a long-running Charging/Climate card.
+    struct CommandProgressSession: Sendable {
+        let vin: String
+        let vehicleId: UUID
+        let vehicle: VehicleSnapshot
+        let kind: LiveActivityCommandKind
+        let startedAt: Date
+        let hadPreexistingActivity: Bool
+        let preexistingActivityType: LiveActivityType?
+        let activityId: String?
+        let pushStartTask: Task<String?, Never>?
+        let climatePresetName: String?
+        let climatePresetIcon: String?
+        let selfHostedServerURL: String?
+    }
+
+    /// Starts (or overlays onto an existing card) a progress Live Activity right
+    /// before executing a vehicle command from Siri, Shortcuts, Widgets, or Control Center.
+    func beginCommandProgress(
+        for vehicle: BBVehicle,
+        kind: LiveActivityCommandKind,
+        climatePresetName: String? = nil,
+        climatePresetIcon: String? = nil
+    ) async -> CommandProgressSession? {
+        #if canImport(ActivityKit)
+        guard AppSettings.liveLiveActivitiesEnabled() else { return nil }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return nil }
+
+        let now = Date()
+        let snapshot = VehicleSnapshot(vehicle)
+        let status = createStatusFromVehicle(vehicle) ?? fallbackStatus(for: vehicle)
+        let selfHostedServerURL = vehicle.account?.activeSelfHostedServerURL
+        let progress = LiveActivityCommandProgress(kind: kind, phase: .inProgress, startedAt: now)
+
+        if let existing = Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id) {
+            let currentState = existing.content.state.resolved()
+            var updatedState = currentState
+            updatedState.commandProgress = progress
+            updatedState.vehicleName = vehicle.displayName
+            updatedState.chargingColorName = vehicle.chargingColorName
+            if kind == .startClimate {
+                updatedState.climatePresetName = climatePresetName ?? currentState.climatePresetName
+                updatedState.climatePresetIcon = climatePresetIcon ?? currentState.climatePresetIcon
+            }
+            nonisolated(unsafe) let activity = existing
+            await activity.update(ActivityContent(state: updatedState, staleDate: existing.content.staleDate))
+            AppLogger.liveActivity.info(
+                "Overlaying command progress (\(kind.rawValue, privacy: .public)) onto existing Live Activity \(existing.id.prefix(8), privacy: .public)"
+            )
+            return CommandProgressSession(
+                vin: vehicle.vin,
+                vehicleId: vehicle.id,
+                vehicle: snapshot,
+                kind: kind,
+                startedAt: now,
+                hadPreexistingActivity: true,
+                preexistingActivityType: currentState.activityType,
+                activityId: existing.id,
+                pushStartTask: nil,
+                climatePresetName: climatePresetName ?? currentState.climatePresetName,
+                climatePresetIcon: climatePresetIcon ?? currentState.climatePresetIcon,
+                selfHostedServerURL: selfHostedServerURL
+            )
+        }
+
+        let initialType = kind.transitionsToPersistentActivityType ?? .command
+        let contentState = VehicleActivityAttributes.ContentState(
+            status: status,
+            activityType: initialType,
+            activityState: .starting,
+            climatePresetName: climatePresetName,
+            climatePresetIcon: climatePresetIcon,
+            vehicleName: vehicle.displayName,
+            chargingColorName: vehicle.chargingColorName,
+            startedAt: now,
+            commandProgress: progress
+        )
+        let attributes = VehicleActivityAttributes(
+            vehicleName: vehicle.displayName,
+            vin: vehicle.vin,
+            vehicleId: vehicle.id,
+            startClimateColorName: vehicle.startClimateColorName,
+            chargingColorName: vehicle.chargingColorName
+        )
+
+        let needsPushToken = (kind.transitionsToPersistentActivityType != nil) && (selfHostedServerURL != nil)
+        do {
+            let activity = try Activity.request(
+                attributes: attributes,
+                content: ActivityContent(state: contentState, staleDate: now.addingTimeInterval(5 * 60)),
+                pushType: needsPushToken ? .token : nil
+            )
+            AppLogger.liveActivity.info(
+                "Started command progress Live Activity \(activity.id.prefix(8), privacy: .public) directly for \(kind.rawValue, privacy: .public)"
+            )
+            return CommandProgressSession(
+                vin: vehicle.vin,
+                vehicleId: vehicle.id,
+                vehicle: snapshot,
+                kind: kind,
+                startedAt: now,
+                hadPreexistingActivity: false,
+                preexistingActivityType: nil,
+                activityId: activity.id,
+                pushStartTask: nil,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon,
+                selfHostedServerURL: selfHostedServerURL
+            )
+        } catch {
+            AppLogger.liveActivity.info(
+                "Direct Activity.request for \(kind.rawValue, privacy: .public) unavailable (\(error)); falling back to push-to-start"
+            )
+            // Fire push-to-start concurrently so we never delay the vehicle API command.
+            let pushTask = Task<String?, Never> { @MainActor [weak self] in
+                guard let self else { return nil }
+                let activity = await self.startActivityByPush(
+                    for: snapshot,
+                    status: status,
+                    activityType: initialType,
+                    activityState: .starting,
+                    commandProgress: progress,
+                    climatePresetName: climatePresetName,
+                    climatePresetIcon: climatePresetIcon,
+                    alertTitle: kind.pushStartAlertTitle,
+                    alertBody: ""
+                )
+                return activity?.id
+            }
+            return CommandProgressSession(
+                vin: vehicle.vin,
+                vehicleId: vehicle.id,
+                vehicle: snapshot,
+                kind: kind,
+                startedAt: now,
+                hadPreexistingActivity: false,
+                preexistingActivityType: nil,
+                activityId: nil,
+                pushStartTask: pushTask,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon,
+                selfHostedServerURL: selfHostedServerURL
+            )
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    /// Updates the subtitle detail on an in-flight command progress Live Activity
+    /// (for example switching from "Sending…" to "Confirming…").
+    func updateCommandProgressDetail(_ session: CommandProgressSession?, detail: String) async {
+        #if canImport(ActivityKit)
+        guard let session else { return }
+        let target: Activity<VehicleActivityAttributes>? = {
+            if let id = session.activityId {
+                return Activity<VehicleActivityAttributes>.activities.first { $0.id == id && Self.isLive($0) }
+            }
+            return Self.activity(forVIN: session.vin, vehicleId: session.vehicleId)
+        }()
+        guard let activity = target else { return }
+        var state = activity.content.state.resolved()
+        guard var progress = state.commandProgress, progress.phase == .inProgress else { return }
+        progress.detail = detail
+        state.commandProgress = progress
+        nonisolated(unsafe) let liveActivity = activity
+        await liveActivity.update(ActivityContent(state: state, staleDate: liveActivity.content.staleDate))
+        #endif
+    }
+
+    /// Finalizes a command progress Live Activity after the vehicle API call completes.
+    func finishCommandProgress(
+        _ session: CommandProgressSession?,
+        result: Result<Void, Error>,
+        updatedVehicleStatus: VehicleStatus? = nil
+    ) async {
+        #if canImport(ActivityKit)
+        guard let session else { return }
+
+        var targetActivity: Activity<VehicleActivityAttributes>? = {
+            if let id = session.activityId {
+                return Activity<VehicleActivityAttributes>.activities.first { $0.id == id && Self.isLive($0) }
+            }
+            return Self.activity(forVIN: session.vin, vehicleId: session.vehicleId)
+        }()
+
+        // If push-to-start was still delivering when the command returned, wait briefly.
+        if targetActivity == nil, let pushTask = session.pushStartTask {
+            let resolvedId: String? = await withTaskGroup(of: String?.self) { group in
+                group.addTask { await pushTask.value }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(2.5))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            if let resolvedId {
+                targetActivity = Activity<VehicleActivityAttributes>.activities.first {
+                    $0.id == resolvedId && Self.isLive($0)
+                }
+            }
+            if targetActivity == nil {
+                targetActivity = Self.activity(forVIN: session.vin, vehicleId: session.vehicleId)
+            }
+        }
+        session.pushStartTask?.cancel()
+
+        guard let activity = targetActivity else {
+            AppLogger.liveActivity.info(
+                "No Live Activity available to finalize for \(session.kind.rawValue, privacy: .public)"
+            )
+            return
+        }
+
+        nonisolated(unsafe) let liveActivity = activity
+        var state = activity.content.state.resolved()
+        if let updatedVehicleStatus {
+            state.status = updatedVehicleStatus
+        }
+        state.vehicleName = session.vehicle.displayName
+        state.chargingColorName = session.vehicle.chargingColorName
+        if let presetName = session.climatePresetName {
+            state.climatePresetName = presetName
+        }
+        if let presetIcon = session.climatePresetIcon {
+            state.climatePresetIcon = presetIcon
+        }
+
+        let completedAt = Date()
+        switch result {
+        case .success:
+            if session.kind == .lock {
+                state.status.lockStatus = .locked
+                state.status.lastUpdated = completedAt
+            } else if session.kind == .unlock {
+                state.status.lockStatus = .unlocked
+                state.status.lastUpdated = completedAt
+            }
+            state.activityState = .running
+            state.commandProgress = LiveActivityCommandProgress(
+                kind: session.kind,
+                phase: .succeeded,
+                startedAt: session.startedAt,
+                completedAt: completedAt
+            )
+
+            // 1. Commands that transition into a long-running Live Activity (Start Charge / Start Climate).
+            if let persistentType = session.kind.transitionsToPersistentActivityType {
+                state.activityType = persistentType
+                let staleDate = Self.staleDate(for: state.status)
+                await liveActivity.update(ActivityContent(state: state, staleDate: staleDate))
+
+                if let serverURL = session.selfHostedServerURL {
+                    await registerSelfHostedPushTokenBriefly(
+                        for: liveActivity,
+                        serverURL: serverURL,
+                        vin: session.vin,
+                        activityType: persistentType,
+                        vehicleName: session.vehicle.displayName,
+                        chargingColorName: session.vehicle.chargingColorName,
+                        climatePresetName: state.climatePresetName,
+                        climatePresetIcon: state.climatePresetIcon
+                    )
+                } else if persistentType == .charging {
+                    let interval = Self.effectiveChargingIntervalMinutes(fallbackStatus: state.status, activityType: .charging)
+                    await registerWithBackend(
+                        activityType: .charging,
+                        intervalMinutes: interval,
+                        startAt: Self.wakeupStart(for: state.status, activityType: .charging, deferInitialChargingWakeup: true)
+                    )
+                }
+
+                // Transition smoothly to the full Climate or Charging view once confirmed
+                // (or after a short pause for Climate / already-charging EVs).
+                let shouldClearOverlay = persistentType == .climate
+                    || state.status.evStatus?.charging == true
+                if shouldClearOverlay {
+                    try? await Task.sleep(for: .seconds(1.8))
+                    if Self.isLive(liveActivity) {
+                        var steadyState = liveActivity.content.state.resolved()
+                        steadyState.commandProgress = nil
+                        await liveActivity.update(ActivityContent(state: steadyState, staleDate: staleDate))
+                    }
+                }
+                return
+            }
+
+            // 2. Stop commands that end a matching preexisting Charging / Climate activity.
+            if let stopsType = session.kind.endsPreexistingActivityType,
+               session.hadPreexistingActivity,
+               session.preexistingActivityType == stopsType {
+                await liveActivity.update(ActivityContent(state: state, staleDate: nil))
+                try? await Task.sleep(for: .seconds(1.5))
+                await endCommandActivity(liveActivity, finalState: state, dismissAfter: 8)
+                return
+            }
+
+            // 3. Transient commands (Lock / Unlock / Stop when standalone).
+            if !session.hadPreexistingActivity {
+                await liveActivity.update(ActivityContent(state: state, staleDate: nil))
+                try? await Task.sleep(for: .seconds(1.5))
+                await endCommandActivity(liveActivity, finalState: state, dismissAfter: 8)
+            } else {
+                await liveActivity.update(ActivityContent(state: state, staleDate: liveActivity.content.staleDate))
+                try? await Task.sleep(for: .seconds(2.2))
+                if Self.isLive(liveActivity) {
+                    var restored = liveActivity.content.state.resolved()
+                    restored.commandProgress = nil
+                    await liveActivity.update(ActivityContent(state: restored, staleDate: liveActivity.content.staleDate))
+                }
+            }
+
+        case .failure(let error):
+            state.commandProgress = LiveActivityCommandProgress(
+                kind: session.kind,
+                phase: .failed,
+                startedAt: session.startedAt,
+                completedAt: completedAt,
+                detail: Self.conciseCommandError(error)
+            )
+            if !session.hadPreexistingActivity {
+                state.activityState = .failed
+                await liveActivity.update(ActivityContent(state: state, staleDate: nil))
+                try? await Task.sleep(for: .seconds(2.0))
+                await endCommandActivity(liveActivity, finalState: state, dismissAfter: 10)
+            } else {
+                await liveActivity.update(ActivityContent(state: state, staleDate: liveActivity.content.staleDate))
+                try? await Task.sleep(for: .seconds(2.8))
+                if Self.isLive(liveActivity) {
+                    var restored = liveActivity.content.state.resolved()
+                    restored.commandProgress = nil
+                    await liveActivity.update(ActivityContent(state: restored, staleDate: liveActivity.content.staleDate))
+                }
+            }
+        }
+        #endif
+    }
+
+    #if canImport(ActivityKit)
+    private func endCommandActivity(
+        _ activity: Activity<VehicleActivityAttributes>,
+        finalState: VehicleActivityAttributes.ContentState,
+        dismissAfter seconds: TimeInterval
+    ) async {
+        nonisolated(unsafe) let target = activity
+        let endedId = target.id
+        selfHostedTokenTasks.removeValue(forKey: endedId)?.cancel()
+        let selfHostedEntry = registeredSelfHostedTokens.removeValue(forKey: endedId)
+        await target.end(
+            ActivityContent(state: finalState, staleDate: nil),
+            dismissalPolicy: .after(Date().addingTimeInterval(seconds))
+        )
+        if let selfHostedEntry, SelfHostedConfig.isPaired(serverURL: selfHostedEntry.serverURL) {
+            try? await SelfHostedClient.unregisterLiveActivityToken(
+                serverURL: selfHostedEntry.serverURL,
+                selfHostedEntry.pushToken
+            )
+        }
+        let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
+            $0.id != endedId && Self.isLive($0)
+        }
+        if !hasOtherActive {
+            await unregisterFromBackend()
+        }
+    }
+
+    /// Registers an activity's pushToken with a self-hosted server synchronously
+    /// (up to 1.5s) so short-lived Widget/Siri extensions hand off Live Activity
+    /// updates to BetterBlueServer before exiting.
+    private func registerSelfHostedPushTokenBriefly(
+        for activity: Activity<VehicleActivityAttributes>,
+        serverURL: String,
+        vin: String,
+        activityType: LiveActivityType,
+        vehicleName: String,
+        chargingColorName: String?,
+        climatePresetName: String?,
+        climatePresetIcon: String?
+    ) async {
+        guard SelfHostedConfig.isPaired(serverURL: serverURL) else { return }
+        nonisolated(unsafe) let observed = activity
+
+        let tokenData: Data?
+        if let existing = observed.pushToken {
+            tokenData = existing
+        } else {
+            tokenData = await withTaskGroup(of: Data?.self) { group in
+                group.addTask {
+                    for await data in observed.pushTokenUpdates {
+                        return data
+                    }
+                    return nil
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(1.5))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+        }
+
+        if let tokenData {
+            let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+            registeredSelfHostedTokens[observed.id] = (serverURL: serverURL, pushToken: hex, activityType: activityType)
+            do {
+                try await SelfHostedClient.registerLiveActivityTokens(
+                    serverURL: serverURL,
+                    SelfHostedLiveActivityTokenRequest(
+                        vin: vin,
+                        activityType: activityType.rawValue,
+                        pushToken: hex,
+                        pushToStartToken: currentPushToStartToken(),
+                        vehicleName: vehicleName,
+                        chargingColorName: chargingColorName,
+                        climatePresetName: climatePresetName,
+                        climatePresetIcon: climatePresetIcon
+                    )
+                )
+                AppLogger.liveActivity.info(
+                    "Registered intent-started Live Activity token \(hex.prefix(12), privacy: .public)... for \(vin.prefix(8), privacy: .public)"
+                )
+            } catch {
+                AppLogger.liveActivity.error(
+                    "Failed registering intent-started Live Activity token for \(vin.prefix(8), privacy: .public): \(error)"
+                )
+            }
+        }
+
+        if Self.isAppActive {
+            observeSelfHostedPushToken(
+                for: observed,
+                serverURL: serverURL,
+                vin: vin,
+                activityType: activityType,
+                vehicleName: vehicleName,
+                chargingColorName: chargingColorName,
+                climatePresetName: climatePresetName,
+                climatePresetIcon: climatePresetIcon
+            )
+        }
+    }
+    #endif
+
+    private static func conciseCommandError(_ error: Error) -> String {
+        let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "Command failed" }
+        if raw.count <= 64 { return raw }
+        return String(raw.prefix(61)) + "…"
+    }
+
     /// Whether the app is in the foreground, where it can start cards
     /// itself. False in extensions, which have no shared application.
     private static var isAppActive: Bool {
@@ -825,6 +1319,10 @@ final class LiveActivityManager {
             contentState.climatePresetIcon = climatePresetIcon ?? currentState.climatePresetIcon
             contentState.vehicleName = vehicle.displayName
             contentState.chargingColorName = vehicle.chargingColorName
+            if let progress = contentState.commandProgress,
+               progress.phase != .inProgress || progress.isExpired() {
+                contentState.commandProgress = nil
+            }
             nonisolated(unsafe) let activity = activity
             Task { @MainActor in
                 await activity.update(ActivityContent(state: contentState, staleDate: Self.staleDate(for: status)))
@@ -1045,14 +1543,37 @@ final class LiveActivityManager {
     private static let pushToStartTokenKey = "LiveActivityPushToStartToken"
     #endif
 
+    /// Shared App Group defaults so both the main app and WidgetExtension
+    /// (interactive widgets / Control Center) can access `pushToStartToken`.
+    private static var sharedDefaults: UserDefaults {
+        UserDefaults(suiteName: AppIdentifiers.appGroup) ?? .standard
+    }
+
+    private static func loadPersistedPushToStartToken() -> String? {
+        sharedDefaults.string(forKey: pushToStartTokenKey)
+            ?? UserDefaults.standard.string(forKey: pushToStartTokenKey)
+    }
+
+    private static func persistPushToStartToken(_ token: String?) {
+        if let token {
+            sharedDefaults.set(token, forKey: pushToStartTokenKey)
+            UserDefaults.standard.set(token, forKey: pushToStartTokenKey)
+        } else {
+            sharedDefaults.removeObject(forKey: pushToStartTokenKey)
+            UserDefaults.standard.removeObject(forKey: pushToStartTokenKey)
+        }
+    }
+
     /// The token the backend uses to start a card on this phone with a
     /// push. iOS hands it out once the app has asked for it and may
-    /// rotate it; the latest is kept so a background wakeup can use it.
-    private(set) var pushToStartToken: String? = UserDefaults.standard.string(forKey: LiveActivityManager.pushToStartTokenKey)
+    /// rotate it; the latest is kept so a background wakeup or widget
+    /// intent can use it.
+    private(set) var pushToStartToken: String? = LiveActivityManager.loadPersistedPushToStartToken()
 
     /// Returns the live OS push-to-start token when available (iOS 17.2+),
-    /// syncing it to `UserDefaults` so stale tokens from another APNs
-    /// environment (e.g. TestFlight -> Xcode Debug) are never sent.
+    /// syncing it to shared App Group `UserDefaults` so extensions always
+    /// see the latest token and stale tokens from another APNs environment
+    /// (e.g. TestFlight -> Xcode Debug) are never sent.
     private func currentPushToStartToken() -> String? {
         #if canImport(ActivityKit)
         if #available(iOS 17.2, *),
@@ -1060,11 +1581,15 @@ final class LiveActivityManager {
             let liveHex = liveData.map { String(format: "%02x", $0) }.joined()
             if liveHex != pushToStartToken {
                 pushToStartToken = liveHex
-                UserDefaults.standard.set(liveHex, forKey: Self.pushToStartTokenKey)
+                Self.persistPushToStartToken(liveHex)
             }
             return liveHex
         }
         #endif
+        if let persisted = Self.loadPersistedPushToStartToken() {
+            pushToStartToken = persisted
+            return persisted
+        }
         return pushToStartToken
     }
 
@@ -1073,12 +1598,16 @@ final class LiveActivityManager {
         #if canImport(ActivityKit)
         guard !isObservingPushToStartTokens else { return }
         isObservingPushToStartTokens = true
+        // Mirror any previously stored token into the shared App Group immediately.
+        if let existing = currentPushToStartToken() {
+            Self.persistPushToStartToken(existing)
+        }
         Task {
             for await data in Activity<VehicleActivityAttributes>.pushToStartTokenUpdates {
                 let token = data.map { String(format: "%02x", $0) }.joined()
                 let changed = token != pushToStartToken
                 pushToStartToken = token
-                UserDefaults.standard.set(token, forKey: Self.pushToStartTokenKey)
+                Self.persistPushToStartToken(token)
                 if changed {
                     AppLogger.liveActivity.info("Push-to-start token updated: \(token.prefix(12), privacy: .public)... (len=\(token.count))")
                 }
@@ -1136,6 +1665,7 @@ final class LiveActivityManager {
         guard SelfHostedConfig.hasAnyPairedServer else { return }
 
         let resolvedState = activity.content.state.resolved()
+        guard resolvedState.activityType != .command else { return }
         let vin = !activity.attributes.vin.isEmpty ? activity.attributes.vin : resolvedState.status.vin
         guard !vin.isEmpty else {
             AppLogger.liveActivity.warning("Observed Live Activity \(activity.id.prefix(8), privacy: .public) with empty VIN after decrypt")
@@ -1257,15 +1787,22 @@ final class LiveActivityManager {
         VehicleActivityAttributes.ContentState.placeholderStatus
     }
 
-    /// Asks the backend to start a charging card with a push — the only
-    /// way to start one while the app is in the background — then fills
-    /// it in with `status` once it appears. What goes to the backend
+    /// Asks the backend to start a Live Activity card with a push — used
+    /// when iOS denies direct `Activity.request` in the background — then
+    /// fills it in with `status` once it appears. What goes to the backend
     /// identifies nothing: an empty name and VIN, the stand-in status, and
     /// the vehicle's app-local id so the card can be matched up again.
     /// Returns nil if there's no token or no card turns up in time.
     private func startActivityByPush(
         for vehicle: VehicleSnapshot,
         status: VehicleStatus,
+        activityType: LiveActivityType = .charging,
+        activityState: LiveActivityState = .running,
+        commandProgress: LiveActivityCommandProgress? = nil,
+        climatePresetName: String? = nil,
+        climatePresetIcon: String? = nil,
+        alertTitle: String = "Charging Started",
+        alertBody: String = "Your vehicle is charging.",
         excluding excludedId: String? = nil
     ) async -> Activity<VehicleActivityAttributes>? {
         guard let token = currentPushToStartToken() else {
@@ -1273,11 +1810,21 @@ final class LiveActivityManager {
             return nil
         }
 
-        let attributes = VehicleActivityAttributes(vehicleName: "", vin: "", vehicleId: vehicle.id)
+        let attributes = VehicleActivityAttributes(
+            vehicleName: "",
+            vin: "",
+            vehicleId: vehicle.id,
+            startClimateColorName: vehicle.startClimateColorName,
+            chargingColorName: vehicle.chargingColorName
+        )
+        let relayCommandProgress = commandProgress.map {
+            LiveActivityCommandProgress(kind: $0.kind, phase: $0.phase, startedAt: $0.startedAt)
+        }
         let placeholder = VehicleActivityAttributes.ContentState(
             status: Self.placeholderStatus,
-            activityType: .charging,
-            activityState: .starting
+            activityType: activityType,
+            activityState: .starting,
+            commandProgress: relayCommandProgress
         )
         do {
             let encoder = JSONEncoder()
@@ -1290,13 +1837,13 @@ final class LiveActivityManager {
                 "attributes": attributesJSON,
                 "contentState": stateJSON,
                 "staleDate": Int(Date().addingTimeInterval(10 * 60).timeIntervalSince1970),
-                "alert": ["title": "Charging Started", "body": "Your vehicle is charging."]
+                "alert": ["title": alertTitle, "body": alertBody]
             ]
             let statusCode = try await postToBackend("liveactivity/start", body: body)
             guard statusCode == 200 else {
                 if statusCode == 404 {
                     pushToStartToken = nil
-                    UserDefaults.standard.removeObject(forKey: Self.pushToStartTokenKey)
+                    Self.persistPushToStartToken(nil)
                     AppLogger.liveActivity.warning("Push-to-start token rejected by APNs (404); cleared cached token")
                 } else {
                     AppLogger.liveActivity.error("Push-to-start request failed: \(statusCode)")
@@ -1315,9 +1862,12 @@ final class LiveActivityManager {
 
         var state = placeholder
         state.status = status
-        state.activityState = .running
+        state.activityState = activityState
         state.vehicleName = vehicle.displayName
         state.chargingColorName = vehicle.chargingColorName
+        state.climatePresetName = climatePresetName
+        state.climatePresetIcon = climatePresetIcon
+        state.commandProgress = commandProgress
         state.startedAt = Date()
         nonisolated(unsafe) let started = activity
         await started.update(ActivityContent(state: state, staleDate: Self.staleDate(for: status)))
@@ -1561,8 +2111,133 @@ public enum LiveActivityState: String, Codable, Hashable, Sendable {
     case starting, running, failed
 }
 
+public enum LiveActivityCommandKind: String, Codable, Hashable, Sendable {
+    case lock
+    case unlock
+    case startCharge
+    case stopCharge
+    case startClimate
+    case stopClimate
+
+    public var inProgressTitle: String {
+        switch self {
+        case .lock: return "Locking…"
+        case .unlock: return "Unlocking…"
+        case .startCharge: return "Starting Charge…"
+        case .stopCharge: return "Stopping Charge…"
+        case .startClimate: return "Starting Climate…"
+        case .stopClimate: return "Stopping Climate…"
+        }
+    }
+
+    public var succeededTitle: String {
+        switch self {
+        case .lock: return "Locked"
+        case .unlock: return "Unlocked"
+        case .startCharge: return "Charging Started"
+        case .stopCharge: return "Charging Stopped"
+        case .startClimate: return "Climate Started"
+        case .stopClimate: return "Climate Stopped"
+        }
+    }
+
+    public var failedTitle: String {
+        switch self {
+        case .lock: return "Lock Failed"
+        case .unlock: return "Unlock Failed"
+        case .startCharge: return "Start Charge Failed"
+        case .stopCharge: return "Stop Charge Failed"
+        case .startClimate: return "Start Climate Failed"
+        case .stopClimate: return "Stop Climate Failed"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .lock: return "lock.fill"
+        case .unlock: return "lock.open.fill"
+        case .startCharge: return "bolt.fill"
+        case .stopCharge: return "bolt.slash.fill"
+        case .startClimate: return "fan.fill"
+        case .stopClimate: return "fan.slash"
+        }
+    }
+
+    public var pushStartAlertTitle: String {
+        switch self {
+        case .lock: return "Locking Vehicle"
+        case .unlock: return "Unlocking Vehicle"
+        case .startCharge: return "Starting Charge"
+        case .stopCharge: return "Stopping Charge"
+        case .startClimate: return "Starting Climate"
+        case .stopClimate: return "Stopping Climate"
+        }
+    }
+
+    public var transitionsToPersistentActivityType: LiveActivityType? {
+        switch self {
+        case .startCharge: return .charging
+        case .startClimate: return .climate
+        default: return nil
+        }
+    }
+
+    public var endsPreexistingActivityType: LiveActivityType? {
+        switch self {
+        case .stopCharge: return .charging
+        case .stopClimate: return .climate
+        default: return nil
+        }
+    }
+}
+
+public enum LiveActivityCommandPhase: String, Codable, Hashable, Sendable {
+    case inProgress
+    case succeeded
+    case failed
+}
+
+public struct LiveActivityCommandProgress: Codable, Hashable, Sendable {
+    public var kind: LiveActivityCommandKind
+    public var phase: LiveActivityCommandPhase
+    public var startedAt: Date
+    public var completedAt: Date?
+    public var detail: String?
+
+    public init(
+        kind: LiveActivityCommandKind,
+        phase: LiveActivityCommandPhase,
+        startedAt: Date = Date(),
+        completedAt: Date? = nil,
+        detail: String? = nil
+    ) {
+        self.kind = kind
+        self.phase = phase
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.detail = detail
+    }
+
+    public var title: String {
+        switch phase {
+        case .inProgress: return kind.inProgressTitle
+        case .succeeded: return kind.succeededTitle
+        case .failed: return kind.failedTitle
+        }
+    }
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        switch phase {
+        case .inProgress:
+            return now.timeIntervalSince(startedAt) > 45
+        case .succeeded, .failed:
+            return now.timeIntervalSince(completedAt ?? startedAt) > 15
+        }
+    }
+}
+
 public enum LiveActivityType: String, Codable, Hashable, Sendable {
-    case climate, charging, debug, none
+    case climate, charging, debug, command, none
 
     public func message(for state: LiveActivityState) -> String {
         switch (self, state) {
@@ -1575,6 +2250,9 @@ public enum LiveActivityType: String, Codable, Hashable, Sendable {
         case (.debug, .starting): return "Debug Starting..."
         case (.debug, .running): return "Debug Active"
         case (.debug, .failed): return "Debug Failed"
+        case (.command, .starting): return "Sending Command..."
+        case (.command, .running): return "Command Sent"
+        case (.command, .failed): return "Command Failed"
         case (.none, .starting): return "Updating..."
         case (.none, .running): return "Updated"
         case (.none, .failed): return "Update Failed"
@@ -1613,6 +2291,9 @@ public struct VehicleActivityAttributes: ActivityAttributes {
         /// `ContentState` payload from a self-hosted `BetterBlueServer` relayed
         /// through `BetterBluePushRelay`. `nil` for standard unencrypted updates.
         public var encryptedPayload: String?
+        /// Transient in-flight / just-completed command progress (e.g. Locking,
+        /// Unlocking, Starting Charge from Siri, Widgets, or Control Center).
+        public var commandProgress: LiveActivityCommandProgress?
 
         /// Non-identifying stand-in status used for push-to-start placeholders
         /// and as the cleartext shell when `encryptedPayload` carries the real state.
@@ -1648,7 +2329,8 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             vehicleName: String? = nil,
             chargingColorName: String? = nil,
             startedAt: Date? = nil,
-            encryptedPayload: String? = nil
+            encryptedPayload: String? = nil,
+            commandProgress: LiveActivityCommandProgress? = nil
         ) {
             self.status = status
             self.activityType = activityType
@@ -1662,6 +2344,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             self.chargingColorName = chargingColorName
             self.startedAt = startedAt
             self.encryptedPayload = encryptedPayload
+            self.commandProgress = commandProgress
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -1677,6 +2360,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             case chargingColorName
             case startedAt
             case encryptedPayload
+            case commandProgress
         }
 
         public init(from decoder: Decoder) throws {
@@ -1707,6 +2391,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             self.vehicleName = try container.decodeIfPresent(String.self, forKey: .vehicleName)
             self.chargingColorName = try container.decodeIfPresent(String.self, forKey: .chargingColorName)
             self.startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+            self.commandProgress = try container.decodeIfPresent(LiveActivityCommandProgress.self, forKey: .commandProgress)
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -1728,6 +2413,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             try container.encodeIfPresent(vehicleName, forKey: .vehicleName)
             try container.encodeIfPresent(chargingColorName, forKey: .chargingColorName)
             try container.encodeIfPresent(startedAt, forKey: .startedAt)
+            try container.encodeIfPresent(commandProgress, forKey: .commandProgress)
         }
 
         private nonisolated static let decryptDiagnosticKey = "LiveActivity.lastDecryptDiagnostic"

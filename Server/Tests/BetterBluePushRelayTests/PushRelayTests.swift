@@ -122,17 +122,21 @@ struct PushRelayTests {
     @Test("AES-256-GCM LiveActivityCipher round-trips JSON and rejects tampered boxes / wrong keys")
     func cipherRoundTrip() throws {
         struct SampleState: Codable, Equatable {
+            let vin: String
             let soc: Int
             let powerKW: Double
             let charging: Bool
         }
         let keyB64 = LiveActivityCipher.generateKeyBase64()
         let key = try LiveActivityCipher.parseKey(base64: keyB64)
-        let original = SampleState(soc: 72, powerKW: 9.2, charging: true)
+        let original = SampleState(vin: "KM8KRDDF0NU123456", soc: 72, powerKW: 9.2, charging: true)
 
         let encrypted = try LiveActivityCipher.encryptJSON(original, key: key)
-        #expect(!encrypted.contains("72"))
-        #expect(!encrypted.contains("9.2"))
+        #expect(!encrypted.contains("KM8KRDDF0NU123456"))
+        #expect(!encrypted.contains("powerKW"))
+        // Fresh random nonce per encryption ensures identical plaintexts produce distinct ciphertexts.
+        let encryptedAgain = try LiveActivityCipher.encryptJSON(original, key: key)
+        #expect(encrypted != encryptedAgain)
 
         let decrypted = try LiveActivityCipher.decryptJSON(SampleState.self, from: encrypted, key: key)
         #expect(decrypted == original)
