@@ -33,10 +33,15 @@ private actor MockAPNSSender: APNSSender {
         let staleDate: Int?
         let dismissalDate: Int?
     }
+    struct WidgetCall: Sendable, Equatable {
+        let token: String
+        let isWatchOS: Bool
+    }
 
     var backgroundCalls: [BackgroundCall] = []
     var liveStartCalls: [LiveStartCall] = []
     var liveUpdateCalls: [LiveUpdateCall] = []
+    var widgetCalls: [WidgetCall] = []
     var nextResultsByToken: [String: APNSSendResult] = [:]
     var onSendHook: (@Sendable (String) async -> Void)?
 
@@ -98,6 +103,14 @@ private actor MockAPNSSender: APNSSender {
             staleDate: staleDateEpoch,
             dismissalDate: dismissalDateEpoch
         ))
+        return nextResultsByToken[deviceToken] ?? .sent
+    }
+
+    func sendWidgetUpdate(
+        deviceToken: String,
+        isWatchOS: Bool
+    ) async -> APNSSendResult {
+        widgetCalls.append(WidgetCall(token: deviceToken, isWatchOS: isWatchOS))
         return nextResultsByToken[deviceToken] ?? .sent
     }
 
@@ -423,5 +436,40 @@ struct PushRelayTests {
         #expect(try await store.listWakeups().isEmpty)
         #expect(await apns.liveStartCalls.count == 1)
         #expect(await apns.liveUpdateCalls.count == 2)
+    }
+
+    @Test("Stateless /widgets/push relays iOS and watchOS widget pushes and handles invalid tokens")
+    func widgetPushRelay() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "production")
+        let engine = RelayEngine(store: store, apns: apns, config: config)
+        let router = RelayRouter.build(engine: engine, config: config)
+        let app = Application(router: router)
+
+        await apns.setResult(.failed(status: 400, reason: "BadDeviceToken", isInvalidToken: true), for: validTokenC)
+
+        try await app.test(.router) { client in
+            let iosBody = try JSONEncoder().encode(WidgetPushRequest(pushToken: validTokenA, platform: "ios"))
+            try await client.execute(uri: "/widgets/push", method: .post, body: ByteBuffer(bytes: iosBody)) { res in
+                #expect(res.status == .ok)
+            }
+
+            let watchBody = try JSONEncoder().encode(WidgetPushRequest(pushToken: validTokenB, platform: "watchos"))
+            try await client.execute(uri: "/widgets/push", method: .post, body: ByteBuffer(bytes: watchBody)) { res in
+                #expect(res.status == .ok)
+            }
+
+            let badBody = try JSONEncoder().encode(WidgetPushRequest(pushToken: validTokenC, platform: "ios"))
+            try await client.execute(uri: "/widgets/push", method: .post, body: ByteBuffer(bytes: badBody)) { res in
+                #expect(res.status == .notFound)
+            }
+        }
+
+        let calls = await apns.widgetCalls
+        #expect(calls.count == 3)
+        #expect(calls[0] == .init(token: validTokenA, isWatchOS: false))
+        #expect(calls[1] == .init(token: validTokenB, isWatchOS: true))
+        #expect(calls[2] == .init(token: validTokenC, isWatchOS: false))
     }
 }

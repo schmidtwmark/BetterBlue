@@ -13,5 +13,10 @@
 	<string>$(BB_ICLOUD_CONTAINER)</string>
 	<key>BBKeychainAccessGroup</key>
 	<string>$(DEVELOPMENT_TEAM).$(BB_KEYCHAIN_ACCESS_GROUP)</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

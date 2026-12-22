@@ -313,6 +313,7 @@ public actor RelayEngine {
         switch result {
         case .sent:
             totalLiveActivityPushesRelayed += 1
+            logger.info("Relayed Live Activity \(event.rawValue) push to \(token.prefix(12))...")
             return .ok(SuccessResponse())
         case .payloadTooLarge:
             return .payloadTooLarge(ErrorResponse(error: "Payload exceeds 4096-byte APNs limit"))
@@ -324,6 +325,46 @@ public actor RelayEngine {
                 return .notFound(ErrorResponse(error: "Invalid or expired push token", apnsReason: reason))
             }
             return .badGateway(ErrorResponse(error: "APNs rejected the push", apnsReason: reason))
+        }
+    }
+
+    /// Stateless WidgetKit push relay (`POST /widgets/push`).
+    /// Sends an empty `apns-push-type: widgets` notification (`content-changed: true`)
+    /// so iOS 26 / watchOS 26 widgets reload without waking the main app.
+    public func pushWidgetUpdate(
+        _ req: WidgetPushRequest,
+        clientIP: String,
+        now: Date = Date()
+    ) async -> RelayOutcome<SuccessResponse> {
+        guard let token = req.pushToken, PushValidation.isValidPushToken(token) else {
+            return .badRequest(ErrorResponse(error: "Expected valid pushToken"))
+        }
+        guard apns.isConfigured else {
+            return .internalError(ErrorResponse(error: "APNs not configured"))
+        }
+
+        let ipAllowed = await relayIPRateLimiter.allow(key: clientIP, now: now)
+        let tokenAllowed = await relayTokenRateLimiter.allow(key: token, now: now)
+        guard ipAllowed && tokenAllowed else {
+            return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
+        }
+
+        let isWatchOS = req.platform?.lowercased() == "watchos"
+        let result = await apns.sendWidgetUpdate(deviceToken: token, isWatchOS: isWatchOS)
+        switch result {
+        case .sent:
+            logger.info("Relayed \(isWatchOS ? "watchOS" : "iOS") widget push to \(token.prefix(12))...")
+            return .ok(SuccessResponse())
+        case .payloadTooLarge:
+            return .payloadTooLarge(ErrorResponse(error: "Payload exceeds APNs limit"))
+        case .notConfigured:
+            return .internalError(ErrorResponse(error: "APNs not configured"))
+        case .failed(let status, let reason, let isInvalidToken):
+            logger.warning("Widget relay APNs rejection (\(status ?? 0)): \(reason)")
+            if isInvalidToken {
+                return .notFound(ErrorResponse(error: "Invalid or expired widget push token", apnsReason: reason))
+            }
+            return .badGateway(ErrorResponse(error: "APNs rejected the widget push", apnsReason: reason))
         }
     }
 

@@ -13,15 +13,26 @@ private let validLiveToken = String(repeating: "d", count: 64)
 
 private actor MockPushRelayClient: LiveActivityPushClient {
     var pushes: [LiveActivityPushRequest] = []
+    var widgetPushes: [WidgetPushRequest] = []
     var nextResult: PushRelayResult = .sent
+    var nextWidgetResult: PushRelayResult = .sent
 
     func setNextResult(_ result: PushRelayResult) {
         nextResult = result
     }
 
+    func setNextWidgetResult(_ result: PushRelayResult) {
+        nextWidgetResult = result
+    }
+
     func pushLiveActivity(_ request: LiveActivityPushRequest) async -> PushRelayResult {
         pushes.append(request)
         return nextResult
+    }
+
+    func pushWidgetUpdate(_ request: WidgetPushRequest) async -> PushRelayResult {
+        widgetPushes.append(request)
+        return nextWidgetResult
     }
 }
 
@@ -639,5 +650,112 @@ struct BetterBlueServerTests {
         )
         #expect(pair.accounts.count == 1)
         #expect(pair.accounts[0].username == "newuser@example.com")
+    }
+
+    @Test("WidgetPushEngine sends immediate pushes for discrete flips, debounces battery %, and cleans invalid tokens")
+    func widgetPushEngineBehavior() async throws {
+        let vin = "KM8KRDDF0PU123456"
+        let harness = try await makeTestHarness(vin: vin)
+        let widgetEngine = WidgetPushEngine(
+            store: harness.store,
+            relayClient: harness.relay,
+            debounceInterval: 600
+        )
+
+        let pair = try await harness.auth.pair(
+            request: PairRequest(token: "bb_pair_testbootstrap1234567890", deviceName: "iPhone", platform: "iOS"),
+            clientIP: "127.0.0.1",
+            accounts: []
+        )
+
+        let iosWidgetToken = String(repeating: "e", count: 64)
+        let watchWidgetToken = String(repeating: "f", count: 64)
+        let t0 = Date(timeIntervalSince1970: 1_797_400_000)
+
+        try await widgetEngine.registerToken(
+            deviceId: pair.deviceId,
+            request: WidgetTokenRegisterRequest(pushToken: iosWidgetToken, platform: "ios"),
+            now: t0
+        )
+        try await widgetEngine.registerToken(
+            deviceId: pair.deviceId,
+            request: WidgetTokenRegisterRequest(pushToken: watchWidgetToken, platform: "watchos", vins: [vin]),
+            now: t0
+        )
+
+        let base = harness.oemState.currentStatus
+        // 1. Identical status -> no push
+        let sent0 = await widgetEngine.handleStatusUpdated(vin: vin, previous: base, current: base, now: t0)
+        #expect(sent0 == 0)
+
+        // 2. Battery % tick -> debounced push sent to both iOS + watchOS
+        var pctUp = base
+        pctUp.evStatus?.evRange.percentage = 66
+        let sent1 = await widgetEngine.handleStatusUpdated(vin: vin, previous: base, current: pctUp, now: t0)
+        #expect(sent1 == 2)
+
+        // 3. Another battery % tick 2 minutes later -> suppressed by 10-min debounce
+        var pctUp2 = pctUp
+        pctUp2.evStatus?.evRange.percentage = 67
+        let sent2 = await widgetEngine.handleStatusUpdated(vin: vin, previous: pctUp, current: pctUp2, now: t0.addingTimeInterval(120))
+        #expect(sent2 == 0)
+
+        // 4. Lock state flip 3 minutes later -> immediate push bypasses debounce
+        var flipped = pctUp2
+        flipped.lockStatus = (pctUp2.lockStatus == .locked) ? .unlocked : .locked
+        let sent3 = await widgetEngine.handleStatusUpdated(vin: vin, previous: pctUp2, current: flipped, now: t0.addingTimeInterval(180))
+        #expect(sent3 == 2)
+
+        // 5. Invalid token response prunes tokens from SQLite
+        await harness.relay.setNextWidgetResult(.invalidToken("BadDeviceToken"))
+        var flippedBack = flipped
+        flippedBack.lockStatus = pctUp2.lockStatus
+        let sent4 = await widgetEngine.handleStatusUpdated(vin: vin, previous: flipped, current: flippedBack, now: t0.addingTimeInterval(240))
+        #expect(sent4 == 0)
+        let remaining = try await harness.store.listWidgetTokens(matchingVIN: vin)
+        #expect(remaining.isEmpty)
+    }
+
+    @Test("LiveActivityEngine auto-detects idle EV charging and dispatches encrypted push-to-start")
+    func autoPushToStartOnIdleEVCharge() async throws {
+        let vin = "KM8KRDDF0PU123456"
+        let harness = try await makeTestHarness(vin: vin)
+
+        let pairResp = try await harness.auth.pair(
+            request: PairRequest(token: "bb_pair_testbootstrap1234567890", deviceName: "iPhone", platform: "iOS"),
+            clientIP: "127.0.0.1",
+            accounts: []
+        )
+        _ = try await harness.oem.upsertAccount(AccountUpsertRequest(
+            id: harness.accountId,
+            brand: .hyundai,
+            region: .usa,
+            username: "u@example.com",
+            password: "pw",
+            pin: "1234"
+        ))
+        _ = try await harness.oem.refreshVehicles(forAccount: harness.accountId)
+
+        let ptsToken = String(repeating: "a", count: 160)
+        try await harness.liveActivity.registerTokens(
+            deviceId: pairResp.deviceId,
+            request: LiveActivityTokenRegisterRequest(vin: "", activityType: "charging", pushToStartToken: ptsToken)
+        )
+
+        // Idle car is charging -> tick dispatches encrypted event: .start with placeholder attributes
+        harness.oemState.currentStatus.evStatus?.charging = true
+        let t0 = Date(timeIntervalSince1970: 1_797_500_000)
+        let summary1 = await harness.liveActivity.tick(now: t0)
+        #expect(summary1.autoStarted == 1)
+
+        let pushes = await harness.relay.pushes
+        #expect(pushes.count == 1)
+        #expect(pushes[0].event == .start)
+        #expect(pushes[0].attributesType == "VehicleActivityAttributes")
+        #expect(pushes[0].pushToken == ptsToken)
+
+        // Second tick 3 minutes later is suppressed by push-to-start cooldown until iOS registers update token
+        let summary2 = await harness.liveActivity.tick(now: t0.addingTimeInterval(180))
+        #expect(summary2.autoStarted == 0)
     }
 }

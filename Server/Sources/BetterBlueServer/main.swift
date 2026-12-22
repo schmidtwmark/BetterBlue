@@ -22,6 +22,10 @@ struct BetterBlueServerApp {
             logger.info("Loaded \(seededCount) pre-configured account(s) into encrypted SQLite store")
         }
         let relayClient = HTTPPushRelayClient(baseURL: config.pushRelayURL)
+        let widgetPush = WidgetPushEngine(store: store, relayClient: relayClient)
+        await oem.setStatusUpdatedHandler { vin, previous, current, now in
+            await widgetPush.handleStatusUpdated(vin: vin, previous: previous, current: current, now: now)
+        }
         let liveActivity = LiveActivityEngine(store: store, auth: auth, oem: oem, relayClient: relayClient)
         let jobs = DelayedJobEngine(store: store, oem: oem, liveActivityEngine: liveActivity)
 
@@ -30,7 +34,8 @@ struct BetterBlueServerApp {
             auth: auth,
             oem: oem,
             liveActivity: liveActivity,
-            jobs: jobs
+            jobs: jobs,
+            widgetPush: widgetPush
         )
 
         if let bootstrapToken = await auth.startupBootstrapToken() {

@@ -28,6 +28,10 @@ class BBAccount {
     /// odometer) is stale enough to refetch alongside the next status
     /// request. Nil means it's never been fetched on this device.
     var lastVehiclesFetch: Date?
+    /// Optional self-hosted `BetterBlueServer` base URL bound to this account.
+    /// Non-secret metadata synced across the user's devices via CloudKit;
+    /// each device stores its own Bearer token and encryption key in Shared Keychain.
+    var selfHostedServerURL: String?
 
     @Relationship(deleteRule: .cascade) var vehicles: [BBVehicle]? = []
 
@@ -100,6 +104,29 @@ class BBAccount {
 
     var regionEnum: Region {
         Region(rawValue: region) ?? .usa
+    }
+
+    /// Normalized self-hosted server URL when this real account is bound to a server.
+    var normalizedSelfHostedServerURL: String? {
+        guard brandEnum != .fake, let raw = selfHostedServerURL else { return nil }
+        let normalized = SelfHostedConfig.normalizeURL(raw)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    /// Active self-hosted server URL when this account is bound to a server
+    /// AND this device is currently paired with it.
+    var activeSelfHostedServerURL: String? {
+        guard let url = normalizedSelfHostedServerURL, SelfHostedConfig.isPaired(serverURL: url) else {
+            return nil
+        }
+        return url
+    }
+
+    /// True when this account was linked to a self-hosted server on another device
+    /// (via iCloud) and this device has not paired with that server yet.
+    var needsSelfHostedPairingOnThisDevice: Bool {
+        guard let url = normalizedSelfHostedServerURL else { return false }
+        return !SelfHostedConfig.isPaired(serverURL: url)
     }
 
     /// The login behind this account. Two accounts with the same key sign
@@ -202,6 +229,7 @@ extension BBAccount {
                 logSink: logSink,
                 rememberMeToken: rememberMeToken,
                 deviceId: deviceId,
+                selfHostedServerURL: activeSelfHostedServerURL,
                 onRememberMeTokenRotated: onRotate,
                 onRefreshTokenRotated: refreshTokenRotationHandler(container: container)
             )

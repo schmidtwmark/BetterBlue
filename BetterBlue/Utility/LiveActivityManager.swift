@@ -26,7 +26,11 @@ private let liveActivityBackendURL = "https://betterblue-push-relay-production.u
 final class LiveActivityManager {
     static let shared = LiveActivityManager()
 
+    #if DEBUG
+    private static let deviceTokenKey = "LiveActivityDeviceToken.debug"
+    #else
     private static let deviceTokenKey = "LiveActivityDeviceToken"
+    #endif
 
     /// Persisted APNs device token so cold background wakeups / nightly pushes
     /// can call the backend before `didRegisterForRemoteNotifications` fires.
@@ -35,8 +39,9 @@ final class LiveActivityManager {
     private var lastBackendRegistrationDate: Date?
     private var lastRegisteredIntervalMinutes: Int?
     private var isObservingPushToStartTokens = false
+    private var isObservingSelfHostedActivities = false
     private var selfHostedTokenTasks: [String: Task<Void, Never>] = [:]
-    private var registeredSelfHostedTokens: [String: String] = [:]
+    private var registeredSelfHostedTokens: [String: (serverURL: String, pushToken: String, activityType: LiveActivityType)] = [:]
     private var commandPollTasksByVIN: [String: Task<Void, Never>] = [:]
 
     /// Minimum interval between idempotent foreground re-registrations for an
@@ -819,23 +824,40 @@ final class LiveActivityManager {
             Task { @MainActor in
                 await activity.update(ActivityContent(state: contentState, staleDate: Self.staleDate(for: status)))
             }
-            // Waiting holds the wakeups until the charge is due; charging
-            // wants them now. Re-register when that flips, or when the
-            // foregrounded app refreshes an existing activity whose backend
-            // registration may have expired or been dropped (BetterBlue#138).
-            let isWaiting = status.evStatus?.isWaitingForScheduledCharge == true
-            let desiredInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: type)
-            let intervalChanged = type == .charging && lastRegisteredIntervalMinutes != desiredInterval
-            let registrationStale = !isRegisteredWithBackend
-                || lastBackendRegistrationDate.map { Date().timeIntervalSince($0) >= Self.backendReregisterInterval } ?? true
-            if (type == .charging && (wasWaiting != isWaiting || intervalChanged))
-                || (Self.isAppActive && (type == .charging || type == .debug) && registrationStale) {
-                Task {
-                    await registerWithBackend(
+            let selfHostedServerURL = vehicle.account?.activeSelfHostedServerURL
+            if let selfHostedServerURL {
+                let existingType = registeredSelfHostedTokens[activity.id]?.activityType
+                if selfHostedTokenTasks[activity.id] == nil || existingType != type {
+                    observeSelfHostedPushToken(
+                        for: activity,
+                        serverURL: selfHostedServerURL,
+                        vin: vehicle.vin,
                         activityType: type,
-                        intervalMinutes: desiredInterval,
-                        startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
+                        vehicleName: vehicle.displayName,
+                        chargingColorName: vehicle.chargingColorName,
+                        climatePresetName: climatePresetName,
+                        climatePresetIcon: climatePresetIcon
                     )
+                }
+            } else {
+                // Waiting holds the wakeups until the charge is due; charging
+                // wants them now. Re-register when that flips, or when the
+                // foregrounded app refreshes an existing activity whose backend
+                // registration may have expired or been dropped (BetterBlue#138).
+                let isWaiting = status.evStatus?.isWaitingForScheduledCharge == true
+                let desiredInterval = Self.effectiveChargingIntervalMinutes(fallbackStatus: status, activityType: type)
+                let intervalChanged = type == .charging && lastRegisteredIntervalMinutes != desiredInterval
+                let registrationStale = !isRegisteredWithBackend
+                    || lastBackendRegistrationDate.map { Date().timeIntervalSince($0) >= Self.backendReregisterInterval } ?? true
+                if (type == .charging && (wasWaiting != isWaiting || intervalChanged))
+                    || (Self.isAppActive && (type == .charging || type == .debug) && registrationStale) {
+                    Task {
+                        await registerWithBackend(
+                            activityType: type,
+                            intervalMinutes: desiredInterval,
+                            startAt: Self.wakeupStart(for: status, activityType: type, deferInitialChargingWakeup: true)
+                        )
+                    }
                 }
             }
         } else {
@@ -856,15 +878,16 @@ final class LiveActivityManager {
                 chargingColorName: vehicle.chargingColorName
             )
             do {
-                let useSelfHosted = SelfHostedConfig.isConfigured
+                let selfHostedServerURL = vehicle.account?.activeSelfHostedServerURL
                 let activity = try Activity.request(
                     attributes: attributes,
                     content: ActivityContent(state: contentState, staleDate: Self.staleDate(for: status)),
-                    pushType: useSelfHosted ? .token : nil
+                    pushType: selfHostedServerURL != nil ? .token : nil
                 )
-                if useSelfHosted {
+                if let selfHostedServerURL {
                     observeSelfHostedPushToken(
                         for: activity,
+                        serverURL: selfHostedServerURL,
                         vin: vehicle.vin,
                         activityType: type,
                         vehicleName: vehicle.displayName,
@@ -908,11 +931,6 @@ final class LiveActivityManager {
         intervalMinutes: Int? = nil,
         startAt: Date? = nil
     ) async {
-        // In Self-Hosted Mode, the user's BetterBlueServer pushes priority-10
-        // E2EE Live Activity updates directly via ActivityKit push tokens, so
-        // skip silent /wakeup registration on BetterBlue's shared relay.
-        guard !SelfHostedConfig.isConfigured else { return }
-
         guard let deviceToken = deviceToken else {
             AppLogger.liveActivity.warning("No device token available for backend registration")
             return
@@ -993,12 +1011,15 @@ final class LiveActivityManager {
         nonisolated(unsafe) let activity = existingActivity
         let endedId = activity.id
         selfHostedTokenTasks.removeValue(forKey: endedId)?.cancel()
-        let selfHostedToken = registeredSelfHostedTokens.removeValue(forKey: endedId)
+        let selfHostedEntry = registeredSelfHostedTokens.removeValue(forKey: endedId)
         Task { @MainActor in
             await activity.end(nil, dismissalPolicy: .immediate)
 
-            if let selfHostedToken, SelfHostedConfig.isConfigured {
-                try? await SelfHostedClient.unregisterLiveActivityToken(selfHostedToken)
+            if let selfHostedEntry, SelfHostedConfig.isPaired(serverURL: selfHostedEntry.serverURL) {
+                try? await SelfHostedClient.unregisterLiveActivityToken(
+                    serverURL: selfHostedEntry.serverURL,
+                    selfHostedEntry.pushToken
+                )
             }
 
             let hasOtherActive = Activity<VehicleActivityAttributes>.activities.contains {
@@ -1013,12 +1034,34 @@ final class LiveActivityManager {
 
     // MARK: - Push-to-start
 
+    #if DEBUG
+    private static let pushToStartTokenKey = "LiveActivityPushToStartToken.debug"
+    #else
     private static let pushToStartTokenKey = "LiveActivityPushToStartToken"
+    #endif
 
     /// The token the backend uses to start a card on this phone with a
     /// push. iOS hands it out once the app has asked for it and may
     /// rotate it; the latest is kept so a background wakeup can use it.
     private(set) var pushToStartToken: String? = UserDefaults.standard.string(forKey: LiveActivityManager.pushToStartTokenKey)
+
+    /// Returns the live OS push-to-start token when available (iOS 17.2+),
+    /// syncing it to `UserDefaults` so stale tokens from another APNs
+    /// environment (e.g. TestFlight -> Xcode Debug) are never sent.
+    private func currentPushToStartToken() -> String? {
+        #if canImport(ActivityKit)
+        if #available(iOS 17.2, *),
+           let liveData = Activity<VehicleActivityAttributes>.pushToStartToken {
+            let liveHex = liveData.map { String(format: "%02x", $0) }.joined()
+            if liveHex != pushToStartToken {
+                pushToStartToken = liveHex
+                UserDefaults.standard.set(liveHex, forKey: Self.pushToStartTokenKey)
+            }
+            return liveHex
+        }
+        #endif
+        return pushToStartToken
+    }
 
     /// Starts listening for push-to-start tokens. Call at launch.
     func startObservingPushToStartTokens() {
@@ -1028,38 +1071,102 @@ final class LiveActivityManager {
         Task {
             for await data in Activity<VehicleActivityAttributes>.pushToStartTokenUpdates {
                 let token = data.map { String(format: "%02x", $0) }.joined()
-                guard token != pushToStartToken else { continue }
+                let changed = token != pushToStartToken
                 pushToStartToken = token
                 UserDefaults.standard.set(token, forKey: Self.pushToStartTokenKey)
-                AppLogger.liveActivity.info("Push-to-start token: \(token.prefix(12), privacy: .public)...")
-                if SelfHostedConfig.isConfigured {
-                    try? await SelfHostedClient.registerLiveActivityTokens(
-                        SelfHostedLiveActivityTokenRequest(
-                            vin: "",
-                            activityType: "charging",
-                            pushToken: nil,
-                            pushToStartToken: token,
-                            vehicleName: nil,
-                            chargingColorName: nil,
-                            climatePresetName: nil,
-                            climatePresetIcon: nil
-                        )
-                    )
+                if changed {
+                    AppLogger.liveActivity.info("Push-to-start token updated: \(token.prefix(12), privacy: .public)... (len=\(token.count))")
                 }
+                for serverURL in SelfHostedConfig.pairedServerURLs where SelfHostedConfig.isPaired(serverURL: serverURL) {
+                    do {
+                        try await SelfHostedClient.registerLiveActivityTokens(
+                            serverURL: serverURL,
+                            SelfHostedLiveActivityTokenRequest(
+                                vin: "",
+                                activityType: "charging",
+                                pushToken: nil,
+                                pushToStartToken: token,
+                                vehicleName: nil,
+                                chargingColorName: nil,
+                                climatePresetName: nil,
+                                climatePresetIcon: nil
+                            )
+                        )
+                        AppLogger.liveActivity.info("Synced push-to-start token to \(SelfHostedConfig.displayHost(for: serverURL), privacy: .public)")
+                    } catch {
+                        AppLogger.liveActivity.error("Failed syncing push-to-start token to \(SelfHostedConfig.displayHost(for: serverURL), privacy: .public): \(error)")
+                    }
+                }
+            }
+        }
+        startObservingSelfHostedActivities()
+        #endif
+    }
+
+    /// Continuously watches `Activity.activityUpdates` (and any already-live cards)
+    /// so when a self-hosted server starts a Live Activity via push-to-start in the
+    /// background, the phone immediately registers the new card's update `pushToken`
+    /// back with that server for frequent overnight updates.
+    func startObservingSelfHostedActivities() {
+        #if canImport(ActivityKit)
+        SelfHostedConfig.migrateSecretsToSharedKeychainIfNeeded()
+        guard !isObservingSelfHostedActivities else { return }
+        isObservingSelfHostedActivities = true
+        for existing in Activity<VehicleActivityAttributes>.activities where Self.isLive(existing) {
+            attachSelfHostedObserverIfNeeded(for: existing)
+        }
+        Task { @MainActor [weak self] in
+            for await activity in Activity<VehicleActivityAttributes>.activityUpdates {
+                AppLogger.liveActivity.info("Observed new Live Activity \(activity.id.prefix(8), privacy: .public) state=\(String(describing: activity.activityState), privacy: .public)")
+                self?.attachSelfHostedObserverIfNeeded(for: activity)
             }
         }
         #endif
     }
 
-    /// Called when the user pairs or unpairs a self-hosted `BetterBlueServer`.
-    /// Disables standard `/wakeup` + `/nightly` registrations while paired and
-    /// forwards the device's push-to-start token to the user's server.
-    func handleSelfHostedModeChanged() async {
-        if SelfHostedConfig.isConfigured {
-            await unregisterFromBackend()
-            await syncNightlyCheck()
-            if let token = pushToStartToken {
+    #if canImport(ActivityKit)
+    private func attachSelfHostedObserverIfNeeded(for activity: Activity<VehicleActivityAttributes>) {
+        guard Self.isLive(activity) else { return }
+        guard selfHostedTokenTasks[activity.id] == nil else { return }
+        guard SelfHostedConfig.hasAnyPairedServer else { return }
+
+        let resolvedState = activity.content.state.resolved()
+        let vin = !activity.attributes.vin.isEmpty ? activity.attributes.vin : resolvedState.status.vin
+        guard !vin.isEmpty else {
+            AppLogger.liveActivity.warning("Observed Live Activity \(activity.id.prefix(8), privacy: .public) with empty VIN after decrypt")
+            return
+        }
+
+        guard let container = appModelContainer ?? Self.backgroundContainer() else { return }
+        let context = ModelContext(container)
+        let vehicles = (try? context.fetch(FetchDescriptor<BBVehicle>())) ?? []
+        guard let vehicle = vehicles.first(where: { $0.vin == vin }),
+              let serverURL = vehicle.account?.activeSelfHostedServerURL else {
+            return
+        }
+
+        AppLogger.liveActivity.info("Attaching self-hosted pushToken observer for push-started activity \(activity.id.prefix(8), privacy: .public) VIN=\(vin.prefix(8), privacy: .public) server=\(SelfHostedConfig.displayHost(for: serverURL), privacy: .public)")
+        observeSelfHostedPushToken(
+            for: activity,
+            serverURL: serverURL,
+            vin: vin,
+            activityType: resolvedState.activityType == .none ? .charging : resolvedState.activityType,
+            vehicleName: resolvedState.vehicleName ?? vehicle.displayName,
+            chargingColorName: resolvedState.chargingColorName ?? vehicle.chargingColorName,
+            climatePresetName: resolvedState.climatePresetName,
+            climatePresetIcon: resolvedState.climatePresetIcon
+        )
+    }
+    #endif
+
+    /// Called when the user pairs, unpairs, or changes a self-hosted server binding.
+    /// Syncs push-to-start tokens to all paired servers and updates nightly check registration.
+    func handleSelfHostedModeChanged(serverURL: String? = nil) async {
+        if let token = currentPushToStartToken() {
+            let targets = serverURL.map { [$0] } ?? SelfHostedConfig.pairedServerURLs
+            for targetURL in targets where SelfHostedConfig.isPaired(serverURL: targetURL) {
                 try? await SelfHostedClient.registerLiveActivityTokens(
+                    serverURL: targetURL,
                     SelfHostedLiveActivityTokenRequest(
                         vin: "",
                         activityType: "charging",
@@ -1072,19 +1179,21 @@ final class LiveActivityManager {
                     )
                 )
             }
-        } else {
-            for (_, task) in selfHostedTokenTasks {
-                task.cancel()
-            }
-            selfHostedTokenTasks.removeAll()
-            registeredSelfHostedTokens.removeAll()
-            await syncNightlyCheck()
         }
+
+        // Cancel observers for any server that is no longer paired
+        for (activityId, entry) in registeredSelfHostedTokens where !SelfHostedConfig.isPaired(serverURL: entry.serverURL) {
+            selfHostedTokenTasks.removeValue(forKey: activityId)?.cancel()
+            registeredSelfHostedTokens.removeValue(forKey: activityId)
+        }
+
+        await syncNightlyCheck()
     }
 
     #if canImport(ActivityKit)
     private func observeSelfHostedPushToken(
         for activity: Activity<VehicleActivityAttributes>,
+        serverURL: String,
         vin: String,
         activityType: LiveActivityType,
         vehicleName: String,
@@ -1096,27 +1205,40 @@ final class LiveActivityManager {
         selfHostedTokenTasks[activityId]?.cancel()
         nonisolated(unsafe) let observedActivity = activity
         selfHostedTokenTasks[activityId] = Task { @MainActor [weak self] in
-            for await tokenData in observedActivity.pushTokenUpdates {
-                guard !Task.isCancelled, SelfHostedConfig.isConfigured else { break }
+            var lastSentHex: String?
+            let sendToken: (Data) async -> Void = { tokenData in
+                guard !Task.isCancelled, SelfHostedConfig.isPaired(serverURL: serverURL) else { return }
                 let hex = tokenData.map { String(format: "%02x", $0) }.joined()
-                self?.registeredSelfHostedTokens[activityId] = hex
+                guard hex != lastSentHex else { return }
+                lastSentHex = hex
+                self?.registeredSelfHostedTokens[activityId] = (serverURL: serverURL, pushToken: hex, activityType: activityType)
                 do {
                     try await SelfHostedClient.registerLiveActivityTokens(
+                        serverURL: serverURL,
                         SelfHostedLiveActivityTokenRequest(
                             vin: vin,
                             activityType: activityType.rawValue,
                             pushToken: hex,
-                            pushToStartToken: self?.pushToStartToken,
+                            pushToStartToken: self?.currentPushToStartToken(),
                             vehicleName: vehicleName,
                             chargingColorName: chargingColorName,
                             climatePresetName: climatePresetName,
                             climatePresetIcon: climatePresetIcon
                         )
                     )
-                    AppLogger.liveActivity.info("Registered E2EE Live Activity token with self-hosted server for \(vin.prefix(8), privacy: .public)")
+                    AppLogger.liveActivity.info("Registered Live Activity update token \(hex.prefix(12), privacy: .public)... for \(vin.prefix(8), privacy: .public) on \(SelfHostedConfig.displayHost(for: serverURL), privacy: .public)")
                 } catch {
-                    AppLogger.liveActivity.error("Failed registering Live Activity token with self-hosted server: \(error)")
+                    lastSentHex = nil
+                    AppLogger.liveActivity.error("Failed registering Live Activity update token for \(vin.prefix(8), privacy: .public): \(error)")
                 }
+            }
+
+            if let initialToken = observedActivity.pushToken {
+                await sendToken(initialToken)
+            }
+            for await tokenData in observedActivity.pushTokenUpdates {
+                guard !Task.isCancelled, SelfHostedConfig.isPaired(serverURL: serverURL) else { break }
+                await sendToken(tokenData)
             }
         }
     }
@@ -1141,7 +1263,7 @@ final class LiveActivityManager {
         status: VehicleStatus,
         excluding excludedId: String? = nil
     ) async -> Activity<VehicleActivityAttributes>? {
-        guard let token = pushToStartToken else {
+        guard let token = currentPushToStartToken() else {
             AppLogger.liveActivity.warning("No push-to-start token; can't start a Live Activity from the background")
             return nil
         }
@@ -1167,7 +1289,13 @@ final class LiveActivityManager {
             ]
             let statusCode = try await postToBackend("liveactivity/start", body: body)
             guard statusCode == 200 else {
-                AppLogger.liveActivity.error("Push-to-start request failed: \(statusCode)")
+                if statusCode == 404 {
+                    pushToStartToken = nil
+                    UserDefaults.standard.removeObject(forKey: Self.pushToStartTokenKey)
+                    AppLogger.liveActivity.warning("Push-to-start token rejected by APNs (404); cleared cached token")
+                } else {
+                    AppLogger.liveActivity.error("Push-to-start request failed: \(statusCode)")
+                }
                 return nil
             }
         } catch {
@@ -1238,6 +1366,7 @@ final class LiveActivityManager {
 
     /// What the backend holds for the nightly check.
     private struct NightlyRegistration: Codable, Equatable {
+        let backendURL: String
         let pushToken: String
         /// Local "HH:mm".
         let time: String
@@ -1276,7 +1405,11 @@ final class LiveActivityManager {
             .flatMap { try? JSONDecoder().decode(NightlyRegistration.self, from: $0) }
         let settings = AppSettings.shared
 
-        guard !SelfHostedConfig.isConfigured, settings.liveActivitiesEnabled, settings.nightlyChargeCheckEnabled else {
+        let vehicles = (try? appModelContainer?.mainContext.fetch(FetchDescriptor<BBVehicle>())) ?? []
+        let directVehicles = vehicles.filter { $0.account?.activeSelfHostedServerURL == nil }
+        let allVehiclesAreSelfHosted = !vehicles.isEmpty && directVehicles.isEmpty
+
+        guard !allVehiclesAreSelfHosted, settings.liveActivitiesEnabled, settings.nightlyChargeCheckEnabled else {
             guard lastSent != nil else { return }
             do {
                 let statusCode = try await postToBackend("nightly/unregister", body: ["pushToken": deviceToken])
@@ -1292,9 +1425,9 @@ final class LiveActivityManager {
             return
         }
 
-        let vehicles = (try? appModelContainer?.mainContext.fetch(FetchDescriptor<BBVehicle>())) ?? []
-        let time = Self.nightlyCheckTime(for: vehicles)
+        let time = Self.nightlyCheckTime(for: directVehicles)
         let registration = NightlyRegistration(
+            backendURL: liveActivityBackendURL,
             pushToken: deviceToken,
             time: String(format: "%02d:%02d", time.hour, time.minute),
             timeZone: TimeZone.current.identifier
@@ -1338,7 +1471,12 @@ final class LiveActivityManager {
             let context = ModelContext(container)
             let vehicles = (try? context.fetch(FetchDescriptor<BBVehicle>())) ?? []
             return vehicles
-                .filter { !$0.isHidden && $0.fuelType.hasElectricCapability && $0.account != nil }
+                .filter {
+                    !$0.isHidden
+                        && $0.fuelType.hasElectricCapability
+                        && $0.account != nil
+                        && $0.account?.activeSelfHostedServerURL == nil
+                }
                 .sorted { $0.sortOrder < $1.sortOrder }
                 .map { ($0.vin, $0.id) }
         }()
@@ -1367,13 +1505,16 @@ final class LiveActivityManager {
 
                 guard let ev = status.evStatus else { continue }
                 if ev.charging {
-                    anyCharging = true
                     let interval = Self.wakeupIntervalMinutes(for: status, activityType: .charging)
-                    fastestChargingInterval = fastestChargingInterval.map { min($0, interval) } ?? interval
                     if Self.activity(forVIN: vehicle.vin, vehicleId: vehicle.id) != nil {
+                        anyCharging = true
+                        fastestChargingInterval = fastestChargingInterval.map { min($0, interval) } ?? interval
                         await refreshOrRetireActivity(for: vehicle, status: status)
+                    } else if await startActivityByPush(for: vehicle, status: status) != nil {
+                        anyCharging = true
+                        fastestChargingInterval = fastestChargingInterval.map { min($0, interval) } ?? interval
                     } else {
-                        _ = await startActivityByPush(for: vehicle, status: status)
+                        anyWaiting = true // start failed; let the next nightly attempt retry
                     }
                 } else if ev.isWaitingForScheduledCharge {
                     anyWaiting = true
@@ -1535,8 +1676,19 @@ public struct VehicleActivityAttributes: ActivityAttributes {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.encryptedPayload = try container.decodeIfPresent(String.self, forKey: .encryptedPayload)
-            let isEncryptedOnly = self.encryptedPayload != nil
+            let incomingEncrypted = try container.decodeIfPresent(String.self, forKey: .encryptedPayload)
+            let isEncryptedOnly = incomingEncrypted != nil
+
+            // Decrypt E2EE payloads right at decode time when possible so ActivityKit,
+            // WidgetExtension, Dynamic Island, and the main app all see the cleartext
+            // state immediately without redundant Keychain/AES calls per SwiftUI frame.
+            if let incomingEncrypted,
+               let decrypted = Self.decryptEnvelope(incomingEncrypted, using: nil).state {
+                self = decrypted
+                return
+            }
+
+            self.encryptedPayload = incomingEncrypted
             self.status = try container.decodeIfPresent(VehicleStatus.self, forKey: .status) ?? Self.placeholderStatus
             self.activityType = try container.decodeIfPresent(LiveActivityType.self, forKey: .activityType)
                 ?? (isEncryptedOnly ? .charging : .none)
@@ -1573,27 +1725,99 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             try container.encodeIfPresent(startedAt, forKey: .startedAt)
         }
 
-        /// Decrypts `encryptedPayload` using the supplied key (or the shared Keychain
-        /// key when `key` is `nil`), returning the resolved cleartext `ContentState`.
-        /// Standard unencrypted states (`encryptedPayload == nil`) are returned unchanged.
+        private nonisolated static let decryptDiagnosticKey = "LiveActivity.lastDecryptDiagnostic"
+        private nonisolated static let decryptDiagnosticFilename = "last_la_decrypt_diag.txt"
+
+        private nonisolated static var decryptDiagnosticFileURL: URL? {
+            FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: AppIdentifiers.appGroup)?
+                .appendingPathComponent(decryptDiagnosticFilename)
+        }
+
+        /// Last non-secret decryption diagnostic written by the WidgetExtension or app
+        /// into the shared App Group so issues on the Lock Screen can be inspected in-app.
+        public nonisolated static var lastDecryptDiagnostic: String? {
+            if let fileURL = decryptDiagnosticFileURL,
+               let text = try? String(contentsOf: fileURL, encoding: .utf8),
+               !text.isEmpty {
+                return text
+            }
+            return UserDefaults(suiteName: AppIdentifiers.appGroup)?.string(forKey: decryptDiagnosticKey)
+        }
+
+        private nonisolated static func recordDecryptDiagnostic(_ message: String) {
+            let time = Date().formatted(date: .omitted, time: .standard)
+            let formatted = "[\(time)] \(message)"
+            if let fileURL = decryptDiagnosticFileURL {
+                try? Data(formatted.utf8).write(to: fileURL, options: .atomic)
+            }
+            UserDefaults(suiteName: AppIdentifiers.appGroup)?
+                .set(formatted, forKey: decryptDiagnosticKey)
+        }
+
+        /// Attempts to decrypt a base64 AES-256-GCM `ContentState` envelope using `key`
+        /// (or every stored self-hosted server key in the shared Keychain when `key` is `nil`).
+        private nonisolated static func decryptEnvelope(
+            _ encryptedPayload: String,
+            using key: SymmetricKey?
+        ) -> (state: ContentState?, errorHint: String?) {
+            let serverURLs = SelfHostedConfig.pairedServerURLs
+            let candidateKeys: [SymmetricKey]
+            let loadSummary: String
+            if let key {
+                candidateKeys = [key]
+                loadSummary = "explicit"
+            } else {
+                let loaded = LiveActivityCrypto.loadAllKeysWithDiagnostics(serverURLs: serverURLs)
+                candidateKeys = loaded.keys
+                loadSummary = loaded.summary
+            }
+            guard !candidateKeys.isEmpty else {
+                let msg = "noKeys(urls=\(serverURLs.count) \(loadSummary))"
+                AppLogger.liveActivity.warning("Live Activity decrypt skipped: \(msg, privacy: .public)")
+                Self.recordDecryptDiagnostic(msg)
+                return (nil, msg)
+            }
+            var errors: [String] = []
+            for candidate in candidateKeys {
+                let fp = LiveActivityCrypto.keyFingerprint(candidate)
+                let plaintext: Data
+                do {
+                    plaintext = try LiveActivityCrypto.decrypt(encryptedPayload, key: candidate)
+                } catch {
+                    errors.append("aes[\(fp)]:\(error)")
+                    continue
+                }
+                do {
+                    let decoder = JSONDecoder()
+                    decoder.dateDecodingStrategy = .iso8601
+                    var decrypted = try decoder.decode(ContentState.self, from: plaintext)
+                    decrypted.encryptedPayload = nil
+                    Self.recordDecryptDiagnostic("ok(fp=\(fp) soc=\(Int(decrypted.status.evStatus?.evRange.percentage ?? 0))% bytes=\(plaintext.count))")
+                    return (decrypted, nil)
+                } catch {
+                    errors.append("decode[\(fp) bytes=\(plaintext.count)]:\(error)")
+                }
+            }
+            let msg = "failed(keys=\(candidateKeys.count) \(loadSummary)): \(errors.joined(separator: "; "))"
+            AppLogger.liveActivity.error("Live Activity decrypt failed: \(msg, privacy: .public)")
+            Self.recordDecryptDiagnostic(msg)
+            return (nil, msg)
+        }
+
+        /// Decrypts `encryptedPayload` using the supplied key (or trying every stored
+        /// self-hosted server key in the shared Keychain/App Group when `key` is `nil`),
+        /// returning the resolved cleartext `ContentState`.
         public nonisolated func resolved(using key: SymmetricKey? = nil) -> ContentState {
             guard let encryptedPayload else { return self }
-            guard let resolvedKey = key ?? LiveActivityCrypto.loadKey() else {
-                AppLogger.liveActivity.warning("Live Activity has encryptedPayload but no decryption key is stored")
-                return self
-            }
-            do {
-                var decrypted = try LiveActivityCrypto.decryptJSON(
-                    ContentState.self,
-                    from: encryptedPayload,
-                    key: resolvedKey
-                )
-                decrypted.encryptedPayload = nil
-                return decrypted
-            } catch {
-                AppLogger.liveActivity.error("Failed to decrypt Live Activity payload: \(error)")
-                return self
-            }
+            return Self.decryptEnvelope(encryptedPayload, using: key).state ?? self
+        }
+
+        /// Same as `resolved()`, plus the in-memory failure reason (never stale cross-process data).
+        public nonisolated func resolvedWithDiagnostic(using key: SymmetricKey? = nil) -> (state: ContentState, errorHint: String?) {
+            guard let encryptedPayload else { return (self, nil) }
+            let result = Self.decryptEnvelope(encryptedPayload, using: key)
+            return (result.state ?? self, result.errorHint)
         }
 
         /// Produces a cleartext-free encrypted `ContentState` envelope suitable for

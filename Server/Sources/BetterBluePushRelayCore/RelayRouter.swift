@@ -83,6 +83,13 @@ public enum RelayRouter {
             return outcomeResponse(await engine.pushLiveActivity(body, clientIP: extractClientIP(request)))
         }
 
+        router.post("/widgets/push") { request, _ -> Response in
+            guard let body: WidgetPushRequest = await decodeBody(request) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.pushWidgetUpdate(body, clientIP: extractClientIP(request)))
+        }
+
         return router
     }
 

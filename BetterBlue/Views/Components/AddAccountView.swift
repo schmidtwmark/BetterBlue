@@ -68,6 +68,7 @@ struct AddAccountView: View {
     /// could tap it accidentally. Switching back to Password mode is
     /// instant (no sheet).
     @State private var showingRefreshTokenInfo: Bool = false
+    @State private var selectedSelfHostedServerURL: String?
     /// Populated when login or first vehicle-load fails so the form can
     /// render a full `ErrorDetailsView` (headline + summary + technical
     /// details collapsed by default).
@@ -210,6 +211,30 @@ struct AddAccountView: View {
                 .onChange(of: selectedRegion) { _, newRegion in
                     if !(selectedBrand == .hyundai && newRegion == .europe) {
                         useToken = false
+                    }
+                }
+
+                NavigationLink {
+                    SelfHostedServerView(
+                        selectedServerURL: $selectedSelfHostedServerURL,
+                        onImportedServerAccounts: {
+                            dismiss()
+                        }
+                    )
+                } label: {
+                    HStack {
+                        Label("Server Settings", systemImage: "server.rack")
+                        Spacer()
+                        if let serverURL = selectedSelfHostedServerURL,
+                           SelfHostedConfig.isPaired(serverURL: serverURL) {
+                            Text("Self-Hosted")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("Direct")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -416,6 +441,11 @@ struct AddAccountView: View {
             brand: selectedBrand,
             region: selectedRegion
         )
+        if selectedBrand != .fake && !isTestAccount,
+           let serverURL = selectedSelfHostedServerURL,
+           SelfHostedConfig.isPaired(serverURL: serverURL) {
+            bbAccount.selfHostedServerURL = serverURL
+        }
 
         // Debug short-circuit: throw before we even hit the fake client so
         // the error-details card on this screen renders against a known

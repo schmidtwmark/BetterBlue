@@ -119,6 +119,16 @@ struct SettingsView: View {
                                 }
 
                                 Spacer()
+
+                                if account.activeSelfHostedServerURL != nil {
+                                    Text("Self-Hosted")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                } else if account.needsSelfHostedPairingOnThisDevice {
+                                    Text("Pair Needed")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
                             }
                         }
                     }
@@ -136,34 +146,6 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.blue)
                     }
-                }
-
-                Section {
-                    NavigationLink {
-                        SelfHostedServerView()
-                    } label: {
-                        HStack {
-                            Label("Self-Hosted Server", systemImage: "server.rack")
-                            Spacer()
-                            if SelfHostedConfig.isConfigured {
-                                Text("Connected")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
-                            } else if SelfHostedConfig.needsPairingOnThisDevice {
-                                Text("Pair Needed")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            } else {
-                                Text("Off")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Server")
-                } footer: {
-                    Text("Optional: connect to your own BetterBlueServer for priority-10 encrypted Live Activities and server-side Walk-Away Lock.")
                 }
 
                 Section {

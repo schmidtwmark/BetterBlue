@@ -15,6 +15,7 @@ public enum ServerRouter {
         oem: OEMSessionManager,
         liveActivity: LiveActivityEngine,
         jobs: DelayedJobEngine,
+        widgetPush: WidgetPushEngine? = nil,
         startedAt: Date = Date()
     ) -> Router<BasicRequestContext> {
         let router = Router()
@@ -288,6 +289,34 @@ public enum ServerRouter {
             }
         }
 
+        // MARK: - WidgetKit Push Tokens
+
+        router.post("/v1/widgets/tokens") { request, _ -> Response in
+            await authenticated(request, auth: auth) { device in
+                guard let widgetPush else {
+                    return jsonResponse(status: .serviceUnavailable, body: ServerAPIErrorResponse(error: "Widget push not configured"))
+                }
+                guard let body: WidgetTokenRegisterRequest = await decodeBody(request) else {
+                    return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid JSON body"))
+                }
+                try await widgetPush.registerToken(deviceId: device.id, request: body)
+                return jsonResponse(status: .ok, body: SuccessResponse(success: true))
+            }
+        }
+
+        router.delete("/v1/widgets/tokens") { request, _ -> Response in
+            await authenticated(request, auth: auth) { _ in
+                guard let widgetPush else {
+                    return jsonResponse(status: .serviceUnavailable, body: ServerAPIErrorResponse(error: "Widget push not configured"))
+                }
+                guard let body: WidgetTokenUnregisterRequest = await decodeBody(request) else {
+                    return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid JSON body"))
+                }
+                try await widgetPush.unregisterToken(body.pushToken)
+                return jsonResponse(status: .ok, body: SuccessResponse(success: true))
+            }
+        }
+
         router.get("/v1/jobs") { request, _ -> Response in
             await authenticated(request, auth: auth) { _ in
                 let includeCompleted = request.uri.queryParameters.get("all") == "true"
@@ -401,6 +430,8 @@ public enum ServerRouter {
             switch storeError {
             case .notFound(let msg):
                 return jsonResponse(status: .notFound, body: ServerAPIErrorResponse(error: msg))
+            case .invalidInput(let msg):
+                return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: msg))
             default:
                 return jsonResponse(
                     status: .internalServerError,

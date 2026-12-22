@@ -3,116 +3,141 @@
 //  BetterBlue
 //
 //  Thin-client configuration, HTTP client, and `APIClientProtocol` conformance
-//  for communicating with a user's self-hosted `BetterBlueServer`.
+//  for communicating with one or more self-hosted `BetterBlueServer` instances.
 //
-//  Shared across BetterBlue (iOS), WidgetExtension, BetterBlueWatch Watch App,
-//  and WatchWidgetExtension. Non-secret config lives in the shared App Group
-//  UserDefaults; Bearer deviceToken & Live Activity AES-256-GCM key live in the
-//  shared Keychain Access Group (`SharedKeychain`).
+//  Each `BBAccount` can optionally point to its own `selfHostedServerURL`
+//  (synced via CloudKit as non-secret metadata). Pairing secrets (Bearer
+//  `deviceToken` and Live Activity AES-256-GCM key) are stored per normalized
+//  server URL in the shared Keychain Access Group (`SharedKeychain`), so
+//  BetterBlue (iOS), WidgetExtension, Watch app, and WatchWidget can all read
+//  them — and different accounts can use different servers or stay direct.
 //
 
 import BetterBlueKit
+import CryptoKit
 import Foundation
+
+// MARK: - Per-Server Pairing Metadata
+
+struct PairedServerRecord: Codable, Sendable, Equatable, Identifiable {
+    var id: String { serverURL }
+    let serverURL: String
+    var deviceId: UUID
+    var serverVersion: String?
+    var pairedWatchDeviceId: UUID?
+}
 
 // MARK: - Persistent Configuration (App Group + Shared Keychain)
 
 enum SelfHostedConfig {
     private enum Keys {
-        static let enabled = "SelfHostedServer.enabled"
-        static let serverURL = "SelfHostedServer.serverURL"
-        static let deviceId = "SelfHostedServer.deviceId"
-        static let serverVersion = "SelfHostedServer.serverVersion"
-        static let pairedWatchDeviceId = "SelfHostedServer.pairedWatchDeviceId"
-        static let pairedWatchServerURL = "SelfHostedServer.pairedWatchServerURL"
-        static let dismissedICloudHintURL = "SelfHostedServer.dismissedICloudHintURL"
-        static let iCloudServerURL = "SelfHostedServer.iCloudServerURL"
+        static let pairedServers = "SelfHostedServer.pairedServers"
+        static let dismissedPairPromptURLs = "SelfHostedServer.dismissedPairPromptURLs"
+        static let widgetPushToken = "SelfHostedServer.widgetPushToken"
+        // Legacy single-server keys (migrated automatically on first read)
+        static let legacyEnabled = "SelfHostedServer.enabled"
+        static let legacyServerURL = "SelfHostedServer.serverURL"
+        static let legacyDeviceId = "SelfHostedServer.deviceId"
+        static let legacyServerVersion = "SelfHostedServer.serverVersion"
+        static let legacyPairedWatchDeviceId = "SelfHostedServer.pairedWatchDeviceId"
     }
 
     private nonisolated static var defaults: UserDefaults {
         UserDefaults(suiteName: AppIdentifiers.appGroup) ?? .standard
     }
 
-    nonisolated static var isEnabled: Bool {
-        get { defaults.bool(forKey: Keys.enabled) }
-        set { defaults.set(newValue, forKey: Keys.enabled) }
+    private nonisolated static func tokenAccount(for normalizedURL: String) -> String {
+        "\(SharedKeychain.Key.selfHostedDeviceToken.rawValue).\(LiveActivityCrypto.serverKeySuffix(for: normalizedURL))"
     }
 
-    nonisolated static var serverURL: String {
-        get { defaults.string(forKey: Keys.serverURL) ?? "" }
-        set { defaults.set(normalizeURL(newValue), forKey: Keys.serverURL) }
+    /// Migrates any pre-per-account single-server pairing into `pairedServers` once.
+    private nonisolated static func migrateLegacyIfNeeded() {
+        guard defaults.data(forKey: Keys.pairedServers) == nil else { return }
+        guard defaults.bool(forKey: Keys.legacyEnabled),
+              let rawURL = defaults.string(forKey: Keys.legacyServerURL) else {
+            return
+        }
+        let normalized = normalizeURL(rawURL)
+        guard !normalized.isEmpty,
+              let token = SharedKeychain.loadString(forKey: .selfHostedDeviceToken),
+              let deviceIdStr = defaults.string(forKey: Keys.legacyDeviceId),
+              let deviceId = UUID(uuidString: deviceIdStr) else {
+            return
+        }
+        try? SharedKeychain.saveString(token, forAccount: tokenAccount(for: normalized))
+        if let legacyKey = SharedKeychain.loadString(forKey: .liveActivityEncryptionKey) {
+            try? LiveActivityCrypto.saveKeyBase64(legacyKey, forServerURL: normalized)
+        }
+        let record = PairedServerRecord(
+            serverURL: normalized,
+            deviceId: deviceId,
+            serverVersion: defaults.string(forKey: Keys.legacyServerVersion),
+            pairedWatchDeviceId: defaults.string(forKey: Keys.legacyPairedWatchDeviceId).flatMap(UUID.init(uuidString:))
+        )
+        persistRecords([record])
     }
 
-    nonisolated static var deviceId: UUID? {
-        get { defaults.string(forKey: Keys.deviceId).flatMap(UUID.init(uuidString:)) }
-        set { defaults.set(newValue?.uuidString, forKey: Keys.deviceId) }
-    }
-
-    nonisolated static var serverVersion: String? {
-        get { defaults.string(forKey: Keys.serverVersion) }
-        set { defaults.set(newValue, forKey: Keys.serverVersion) }
-    }
-
-    nonisolated static var pairedWatchDeviceId: UUID? {
-        get { defaults.string(forKey: Keys.pairedWatchDeviceId).flatMap(UUID.init(uuidString:)) }
-        set { defaults.set(newValue?.uuidString, forKey: Keys.pairedWatchDeviceId) }
-    }
-
-    nonisolated static var pairedWatchServerURL: String? {
-        get { defaults.string(forKey: Keys.pairedWatchServerURL) }
-        set { defaults.set(newValue, forKey: Keys.pairedWatchServerURL) }
-    }
-
-    nonisolated static var deviceToken: String? {
-        get { SharedKeychain.loadString(forKey: .selfHostedDeviceToken) }
-        set {
-            if let newValue, !newValue.isEmpty {
-                try? SharedKeychain.saveString(newValue, forKey: .selfHostedDeviceToken)
-            } else {
-                SharedKeychain.delete(forKey: .selfHostedDeviceToken)
-            }
+    private nonisolated static func persistRecords(_ records: [PairedServerRecord]) {
+        if let data = try? JSONEncoder().encode(records) {
+            defaults.set(data, forKey: Keys.pairedServers)
         }
     }
 
-    /// Non-secret server URL synced across the user's Apple ID via iCloud KVS
-    /// so other devices (iPad, Mac, second iPhone) detect that Self-Hosted Mode
-    /// is active and prompt to pair instead of silently fighting for direct OEM sessions.
-    nonisolated static var iCloudHintServerURL: String? {
-        get {
-            guard let raw = NSUbiquitousKeyValueStore.default.string(forKey: Keys.iCloudServerURL) else {
-                return nil
-            }
-            let normalized = normalizeURL(raw)
-            return normalized.isEmpty ? nil : normalized
+    nonisolated static var pairedServers: [PairedServerRecord] {
+        migrateLegacyIfNeeded()
+        guard let data = defaults.data(forKey: Keys.pairedServers),
+              let decoded = try? JSONDecoder().decode([PairedServerRecord].self, from: data) else {
+            return []
         }
-        set {
-            if let newValue {
-                let normalized = normalizeURL(newValue)
-                if !normalized.isEmpty {
-                    NSUbiquitousKeyValueStore.default.set(normalized, forKey: Keys.iCloudServerURL)
-                    NSUbiquitousKeyValueStore.default.synchronize()
-                    return
-                }
-            }
-            NSUbiquitousKeyValueStore.default.removeObject(forKey: Keys.iCloudServerURL)
-            NSUbiquitousKeyValueStore.default.synchronize()
-        }
+        return decoded
     }
 
-    nonisolated static var dismissedICloudHintURL: String? {
-        get { defaults.string(forKey: Keys.dismissedICloudHintURL) }
-        set { defaults.set(newValue, forKey: Keys.dismissedICloudHintURL) }
+    nonisolated static var pairedServerURLs: [String] {
+        pairedServers.map(\.serverURL)
     }
 
-    /// True on an unpaired iCloud-synced device when another device on the same
-    /// Apple ID has paired with a self-hosted BetterBlueServer.
-    nonisolated static var needsPairingOnThisDevice: Bool {
-        guard !isConfigured, let hint = iCloudHintServerURL else { return false }
-        return dismissedICloudHintURL != hint
+    nonisolated static var hasAnyPairedServer: Bool {
+        pairedServers.contains { isPaired(serverURL: $0.serverURL) }
     }
 
-    /// True when paired with a self-hosted `BetterBlueServer` and active.
-    nonisolated static var isConfigured: Bool {
-        isEnabled && !serverURL.isEmpty && deviceToken != nil
+    nonisolated static func record(for serverURL: String) -> PairedServerRecord? {
+        let normalized = normalizeURL(serverURL)
+        guard !normalized.isEmpty else { return nil }
+        return pairedServers.first { $0.serverURL == normalized }
+    }
+
+    nonisolated static func deviceToken(for serverURL: String) -> String? {
+        let normalized = normalizeURL(serverURL)
+        guard !normalized.isEmpty else { return nil }
+        migrateLegacyIfNeeded()
+        return SharedKeychain.loadString(forAccount: tokenAccount(for: normalized))
+    }
+
+    nonisolated static func isPaired(serverURL: String?) -> Bool {
+        guard let serverURL else { return false }
+        let normalized = normalizeURL(serverURL)
+        guard !normalized.isEmpty else { return false }
+        return record(for: normalized) != nil && deviceToken(for: normalized) != nil
+    }
+
+    nonisolated static func deviceId(for serverURL: String) -> UUID? {
+        record(for: serverURL)?.deviceId
+    }
+
+    nonisolated static func serverVersion(for serverURL: String) -> String? {
+        record(for: serverURL)?.serverVersion
+    }
+
+    nonisolated static func pairedWatchDeviceId(for serverURL: String) -> UUID? {
+        record(for: serverURL)?.pairedWatchDeviceId
+    }
+
+    nonisolated static func setPairedWatchDeviceId(_ watchDeviceId: UUID?, for serverURL: String) {
+        let normalized = normalizeURL(serverURL)
+        var records = pairedServers
+        guard let index = records.firstIndex(where: { $0.serverURL == normalized }) else { return }
+        records[index].pairedWatchDeviceId = watchDeviceId
+        persistRecords(records)
     }
 
     nonisolated static func savePairing(
@@ -123,37 +148,147 @@ enum SelfHostedConfig {
         serverVersion: String?
     ) throws {
         let normalized = normalizeURL(serverURL)
-        try SharedKeychain.saveString(deviceToken, forKey: .selfHostedDeviceToken)
-        try LiveActivityCrypto.saveKeyBase64(liveActivityEncryptionKey)
-        self.serverURL = normalized
-        self.deviceId = deviceId
-        self.serverVersion = serverVersion
-        self.isEnabled = true
-        self.dismissedICloudHintURL = nil
-        self.iCloudHintServerURL = normalized
+        guard !normalized.isEmpty else {
+            throw APIError(message: "Invalid self-hosted server URL", apiName: "SelfHosted")
+        }
+        try SharedKeychain.saveString(deviceToken, forAccount: tokenAccount(for: normalized))
+        try LiveActivityCrypto.saveKeyBase64(liveActivityEncryptionKey, forServerURL: normalized)
+
+        var records = pairedServers
+        let existingWatchId = records.first(where: { $0.serverURL == normalized })?.pairedWatchDeviceId
+        records.removeAll { $0.serverURL == normalized }
+        records.append(PairedServerRecord(
+            serverURL: normalized,
+            deviceId: deviceId,
+            serverVersion: serverVersion,
+            pairedWatchDeviceId: existingWatchId
+        ))
+        persistRecords(records)
+        unmarkDismissedPrompt(for: normalized)
     }
 
-    nonisolated static func clearICloudHint() {
-        iCloudHintServerURL = nil
-        dismissedICloudHintURL = nil
+    nonisolated static func clearPairing(for serverURL: String) {
+        let normalized = normalizeURL(serverURL)
+        guard !normalized.isEmpty else { return }
+        var records = pairedServers
+        records.removeAll { $0.serverURL == normalized }
+        persistRecords(records)
+        SharedKeychain.delete(forAccount: tokenAccount(for: normalized))
+        LiveActivityCrypto.clearKey(forServerURL: normalized)
+
+        // Clean up matching legacy keys if present
+        if let legacyURL = defaults.string(forKey: Keys.legacyServerURL),
+           normalizeURL(legacyURL) == normalized {
+            defaults.set(false, forKey: Keys.legacyEnabled)
+            defaults.removeObject(forKey: Keys.legacyServerURL)
+            defaults.removeObject(forKey: Keys.legacyDeviceId)
+            defaults.removeObject(forKey: Keys.legacyServerVersion)
+            defaults.removeObject(forKey: Keys.legacyPairedWatchDeviceId)
+            SharedKeychain.delete(forKey: .selfHostedDeviceToken)
+            LiveActivityCrypto.clearKey()
+        }
     }
 
-    nonisolated static func clearPairing() {
-        isEnabled = false
-        deviceId = nil
-        serverVersion = nil
-        pairedWatchDeviceId = nil
-        pairedWatchServerURL = nil
+    nonisolated static func clearAllPairings() {
+        for record in pairedServers {
+            clearPairing(for: record.serverURL)
+        }
+        defaults.set(false, forKey: Keys.legacyEnabled)
         SharedKeychain.delete(forKey: .selfHostedDeviceToken)
         LiveActivityCrypto.clearKey()
     }
 
+    /// All Live Activity decryption keys across every paired server on this device.
+    nonisolated static func allLiveActivityKeys() -> [SymmetricKey] {
+        LiveActivityCrypto.loadAllKeys(serverURLs: pairedServerURLs)
+    }
+
+    /// Touches every paired server's device token and Live Activity encryption key
+    /// so any secret saved in the private default Keychain before shared Keychain
+    /// entitlements were enabled is automatically copied into the shared access group
+    /// and mirrored into the hardware-encrypted App Group file for `WidgetExtension`.
+    nonisolated static func migrateSecretsToSharedKeychainIfNeeded() {
+        for url in pairedServerURLs {
+            _ = SharedKeychain.loadDataWithStatus(forKey: tokenAccount(for: url))
+            LiveActivityCrypto.mirrorKeychainKeyToAppGroup(forServerURL: url)
+        }
+        LiveActivityCrypto.mirrorLegacyKeychainKeyToAppGroup()
+    }
+
+    /// Cached iOS 26 / watchOS 26 WidgetKit push token stored in the shared App Group
+    /// so newly paired servers receive it immediately without waiting for WidgetKit to rotate it.
+    nonisolated static var widgetPushToken: String? {
+        get { defaults.string(forKey: Keys.widgetPushToken) }
+        set {
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: Keys.widgetPushToken)
+            } else {
+                defaults.removeObject(forKey: Keys.widgetPushToken)
+            }
+        }
+    }
+
+    // MARK: Dismissed Unpaired-Device Prompts
+
+    nonisolated static func isPromptDismissed(for serverURL: String) -> Bool {
+        let normalized = normalizeURL(serverURL)
+        let list = defaults.stringArray(forKey: Keys.dismissedPairPromptURLs) ?? []
+        return list.contains(normalized)
+    }
+
+    nonisolated static func markPromptDismissed(for serverURL: String) {
+        let normalized = normalizeURL(serverURL)
+        guard !normalized.isEmpty else { return }
+        var list = Set(defaults.stringArray(forKey: Keys.dismissedPairPromptURLs) ?? [])
+        list.insert(normalized)
+        defaults.set(Array(list), forKey: Keys.dismissedPairPromptURLs)
+    }
+
+    nonisolated static func unmarkDismissedPrompt(for serverURL: String) {
+        let normalized = normalizeURL(serverURL)
+        var list = Set(defaults.stringArray(forKey: Keys.dismissedPairPromptURLs) ?? [])
+        list.remove(normalized)
+        defaults.set(Array(list), forKey: Keys.dismissedPairPromptURLs)
+    }
+
+    nonisolated static func displayHost(for serverURL: String) -> String {
+        let normalized = normalizeURL(serverURL)
+        return URL(string: normalized)?.host ?? normalized
+    }
+
     nonisolated static func normalizeURL(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
         }
-        return trimmed
+        if !trimmed.contains("://") {
+            let lower = trimmed.lowercased()
+            let hostPart = lower.split(separator: "/", maxSplits: 1).first.map(String.init) ?? lower
+            let isLikelyLocalHTTP = hostPart.hasPrefix("localhost")
+                || hostPart.hasPrefix("127.")
+                || hostPart.hasPrefix("192.168.")
+                || hostPart.hasPrefix("10.")
+                || hostPart.hasPrefix("100.")
+                || hostPart.hasSuffix(".local")
+                || hostPart.contains(".local:")
+                || (hostPart.contains(":") && !hostPart.hasSuffix(":443"))
+            trimmed = (isLikelyLocalHTTP ? "http://" : "https://") + trimmed
+        }
+        guard var components = URLComponents(string: trimmed) else {
+            return trimmed
+        }
+        if let scheme = components.scheme {
+            components.scheme = scheme.lowercased()
+        }
+        if let host = components.host {
+            components.host = host.lowercased()
+        }
+        var result = components.string ?? trimmed
+        while result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result
     }
 }
 
@@ -367,38 +502,14 @@ struct SelfHostedLiveActivityUnregisterRequest: Codable, Sendable {
     let pushToken: String
 }
 
-struct SelfHostedDelayedCommandRequest: Codable, Sendable {
-    let command: SelfHostedCommandDTO
-    let delaySeconds: Int
-    let skipIfAlreadyLocked: Bool?
-    let requireDoorsClosed: Bool?
-    let label: String?
-    let liveActivityPushToken: String?
+struct SelfHostedWidgetTokenRequest: Codable, Sendable {
+    let pushToken: String
+    let platform: String
+    let vins: [String]?
 }
 
-enum SelfHostedDelayedJobStatus: String, Codable, Sendable {
-    case pending
-    case executing
-    case completed
-    case cancelled
-    case skipped
-    case failed
-}
-
-struct SelfHostedDelayedJobDTO: Codable, Sendable, Identifiable, Equatable {
-    let id: UUID
-    let vin: String
-    let accountId: UUID
-    let command: SelfHostedCommandDTO
-    let label: String?
-    let skipIfAlreadyLocked: Bool
-    let requireDoorsClosed: Bool
-    let status: SelfHostedDelayedJobStatus
-    let scheduledAt: Date
-    let executeAt: Date
-    let completedAt: Date?
-    let reason: String?
-    let liveActivityPushToken: String?
+struct SelfHostedWidgetTokenUnregisterRequest: Codable, Sendable {
+    let pushToken: String
 }
 
 private struct SelfHostedErrorEnvelope: Codable, Sendable {
@@ -435,7 +546,7 @@ enum SelfHostedClient {
             method: "GET",
             bearerToken: nil,
             body: Optional<Int>.none,
-            timeout: 10
+            timeout: 25
         )
     }
 
@@ -484,16 +595,17 @@ enum SelfHostedClient {
 
     // MARK: Devices & Invites
 
-    nonisolated static func createInvite() async throws -> SelfHostedCreateInviteResponse {
-        try await authedRequest(path: "/v1/invites", method: "POST", body: Optional<Int>.none)
+    nonisolated static func createInvite(serverURL: String) async throws -> SelfHostedCreateInviteResponse {
+        try await authedRequest(serverURL: serverURL, path: "/v1/invites", method: "POST", body: Optional<Int>.none)
     }
 
-    nonisolated static func listDevices() async throws -> [SelfHostedDeviceSummary] {
-        try await authedRequest(path: "/v1/devices", method: "GET", body: Optional<Int>.none)
+    nonisolated static func listDevices(serverURL: String) async throws -> [SelfHostedDeviceSummary] {
+        try await authedRequest(serverURL: serverURL, path: "/v1/devices", method: "GET", body: Optional<Int>.none)
     }
 
-    nonisolated static func revokeDevice(id: UUID) async throws {
+    nonisolated static func revokeDevice(serverURL: String, id: UUID) async throws {
         let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/devices/\(id.uuidString)",
             method: "DELETE",
             body: Optional<Int>.none
@@ -502,24 +614,26 @@ enum SelfHostedClient {
 
     // MARK: Accounts & MFA
 
-    nonisolated static func listAccounts() async throws -> [SelfHostedAccountSummary] {
-        try await authedRequest(path: "/v1/accounts", method: "GET", body: Optional<Int>.none)
+    nonisolated static func listAccounts(serverURL: String) async throws -> [SelfHostedAccountSummary] {
+        try await authedRequest(serverURL: serverURL, path: "/v1/accounts", method: "GET", body: Optional<Int>.none)
     }
 
-    nonisolated static func upsertAccount(_ payload: SelfHostedAccountUpsertRequest) async throws -> SelfHostedAccountSummary {
-        try await authedRequest(path: "/v1/accounts", method: "POST", body: payload)
+    nonisolated static func upsertAccount(serverURL: String, _ payload: SelfHostedAccountUpsertRequest) async throws -> SelfHostedAccountSummary {
+        try await authedRequest(serverURL: serverURL, path: "/v1/accounts", method: "POST", body: payload)
     }
 
-    nonisolated static func deleteAccount(id: UUID) async throws {
+    nonisolated static func deleteAccount(serverURL: String, id: UUID) async throws {
         let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/accounts/\(id.uuidString)",
             method: "DELETE",
             body: Optional<Int>.none
         )
     }
 
-    nonisolated static func loginAccount(id: UUID) async throws -> SelfHostedAccountSummary {
+    nonisolated static func loginAccount(serverURL: String, id: UUID) async throws -> SelfHostedAccountSummary {
         try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/accounts/\(id.uuidString)/login",
             method: "POST",
             body: Optional<Int>.none,
@@ -527,8 +641,15 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func sendMFACode(accountId: UUID, xid: String, otpKey: String, method: MFAMethod) async throws {
+    nonisolated static func sendMFACode(
+        serverURL: String,
+        accountId: UUID,
+        xid: String,
+        otpKey: String,
+        method: MFAMethod
+    ) async throws {
         let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/accounts/\(accountId.uuidString)/mfa/send",
             method: "POST",
             body: SelfHostedMFASendRequest(xid: xid, otpKey: otpKey, method: method.rawValue),
@@ -537,12 +658,14 @@ enum SelfHostedClient {
     }
 
     nonisolated static func verifyMFACode(
+        serverURL: String,
         accountId: UUID,
         xid: String,
         otpKey: String,
         code: String
     ) async throws -> SelfHostedMFAVerifyResponse {
         try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/accounts/\(accountId.uuidString)/mfa/verify",
             method: "POST",
             body: SelfHostedMFAVerifyRequest(xid: xid, otpKey: otpKey, code: code),
@@ -551,11 +674,13 @@ enum SelfHostedClient {
     }
 
     nonisolated static func completeMFALogin(
+        serverURL: String,
         accountId: UUID,
         sid: String,
         rememberMeToken: String
     ) async throws -> SelfHostedAccountSummary {
         try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/accounts/\(accountId.uuidString)/mfa/complete",
             method: "POST",
             body: SelfHostedMFACompleteRequest(sid: sid, rememberMeToken: rememberMeToken),
@@ -565,9 +690,10 @@ enum SelfHostedClient {
 
     // MARK: Vehicles, Commands, Trips & Surround View
 
-    nonisolated static func listVehicles(refresh: Bool) async throws -> [SelfHostedVehicleSummaryDTO] {
+    nonisolated static func listVehicles(serverURL: String, refresh: Bool) async throws -> [SelfHostedVehicleSummaryDTO] {
         let query = refresh ? "?refresh=true" : ""
         return try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles\(query)",
             method: "GET",
             body: Optional<Int>.none,
@@ -575,9 +701,10 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func fetchVehicleStatus(vin: String, cached: Bool) async throws -> VehicleStatus {
+    nonisolated static func fetchVehicleStatus(serverURL: String, vin: String, cached: Bool) async throws -> VehicleStatus {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         return try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/status?cached=\(cached ? "true" : "false")",
             method: "GET",
             body: Optional<Int>.none,
@@ -585,9 +712,10 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func sendCommand(vin: String, command: VehicleCommand) async throws -> SelfHostedCommandResponse {
+    nonisolated static func sendCommand(serverURL: String, vin: String, command: VehicleCommand) async throws -> SelfHostedCommandResponse {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         return try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/commands",
             method: "POST",
             body: SelfHostedCommandDTO(from: command),
@@ -595,9 +723,10 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func fetchEVTripSummary(vin: String) async throws -> [EVTripSummary] {
+    nonisolated static func fetchEVTripSummary(serverURL: String, vin: String) async throws -> [EVTripSummary] {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         return try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/trips/summary",
             method: "GET",
             body: Optional<Int>.none,
@@ -605,11 +734,12 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func fetchEVTripInfo(vin: String, date: Date) async throws -> [EVTripInfo] {
+    nonisolated static func fetchEVTripInfo(serverURL: String, vin: String, date: Date) async throws -> [EVTripInfo] {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         let isoDate = ISO8601DateFormatter().string(from: date)
         let encodedDate = isoDate.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? isoDate
         return try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/trips/info?date=\(encodedDate)",
             method: "GET",
             body: Optional<Int>.none,
@@ -617,9 +747,10 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func fetchSurroundViewCaptures(vin: String) async throws -> [SurroundViewCapture] {
+    nonisolated static func fetchSurroundViewCaptures(serverURL: String, vin: String) async throws -> [SurroundViewCapture] {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         let dtos: [SelfHostedSurroundViewCaptureDTO] = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/surround-view",
             method: "GET",
             body: Optional<Int>.none,
@@ -628,9 +759,10 @@ enum SelfHostedClient {
         return dtos.map { $0.toModel() }
     }
 
-    nonisolated static func requestSurroundViewCapture(vin: String) async throws {
+    nonisolated static func requestSurroundViewCapture(serverURL: String, vin: String) async throws {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/surround-view/capture",
             method: "POST",
             body: Optional<Int>.none,
@@ -639,11 +771,13 @@ enum SelfHostedClient {
     }
 
     nonisolated static func fetchSurroundViewImagery(
+        serverURL: String,
         vin: String,
         capture: SurroundViewCapture
     ) async throws -> SurroundViewCapture {
         let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
         let loaded: SelfHostedSurroundViewCaptureDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/vehicles/\(encodedVIN)/surround-view/imagery",
             method: "POST",
             body: SelfHostedSurroundViewCaptureDTO(from: capture),
@@ -652,10 +786,14 @@ enum SelfHostedClient {
         return loaded.toModel()
     }
 
-    // MARK: Live Activity Tokens & Delayed Jobs (Walk-Away Lock)
+    // MARK: Live Activity Tokens
 
-    nonisolated static func registerLiveActivityTokens(_ payload: SelfHostedLiveActivityTokenRequest) async throws {
+    nonisolated static func registerLiveActivityTokens(
+        serverURL: String,
+        _ payload: SelfHostedLiveActivityTokenRequest
+    ) async throws {
         let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/liveactivity/tokens",
             method: "POST",
             body: payload,
@@ -663,8 +801,9 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func unregisterLiveActivityToken(_ pushToken: String) async throws {
+    nonisolated static func unregisterLiveActivityToken(serverURL: String, _ pushToken: String) async throws {
         let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
             path: "/v1/liveactivity/tokens",
             method: "DELETE",
             body: SelfHostedLiveActivityUnregisterRequest(pushToken: pushToken),
@@ -672,64 +811,57 @@ enum SelfHostedClient {
         )
     }
 
-    nonisolated static func scheduleDelayedCommand(
-        vin: String,
-        command: VehicleCommand,
-        delaySeconds: Int,
-        skipIfAlreadyLocked: Bool = true,
-        requireDoorsClosed: Bool = true,
-        label: String? = nil,
-        liveActivityPushToken: String? = nil
-    ) async throws -> SelfHostedDelayedJobDTO {
-        let encodedVIN = vin.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? vin
-        return try await authedRequest(
-            path: "/v1/vehicles/\(encodedVIN)/commands/delayed",
+    // MARK: WidgetKit Push Tokens
+
+    nonisolated static func registerWidgetToken(
+        serverURL: String,
+        pushToken: String,
+        platform: String,
+        vins: [String]? = nil
+    ) async throws {
+        let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
+            path: "/v1/widgets/tokens",
             method: "POST",
-            body: SelfHostedDelayedCommandRequest(
-                command: SelfHostedCommandDTO(from: command),
-                delaySeconds: delaySeconds,
-                skipIfAlreadyLocked: skipIfAlreadyLocked,
-                requireDoorsClosed: requireDoorsClosed,
-                label: label,
-                liveActivityPushToken: liveActivityPushToken
-            ),
+            body: SelfHostedWidgetTokenRequest(pushToken: pushToken, platform: platform, vins: vins),
             timeout: 15
         )
     }
 
-    nonisolated static func listDelayedJobs(includeCompleted: Bool = false) async throws -> [SelfHostedDelayedJobDTO] {
-        let query = includeCompleted ? "?all=true" : ""
-        return try await authedRequest(
-            path: "/v1/jobs\(query)",
-            method: "GET",
-            body: Optional<Int>.none,
-            timeout: 15
-        )
-    }
-
-    nonisolated static func cancelDelayedJob(id: UUID) async throws -> SelfHostedDelayedJobDTO {
-        try await authedRequest(
-            path: "/v1/jobs/\(id.uuidString)",
+    nonisolated static func unregisterWidgetToken(serverURL: String, pushToken: String) async throws {
+        let _: SelfHostedSuccessDTO = try await authedRequest(
+            serverURL: serverURL,
+            path: "/v1/widgets/tokens",
             method: "DELETE",
-            body: Optional<Int>.none,
+            body: SelfHostedWidgetTokenUnregisterRequest(pushToken: pushToken),
             timeout: 15
         )
+    }
+
+    /// Forwards the device's cached WidgetKit push token (if available) to `serverURL`.
+    nonisolated static func syncCachedWidgetToken(to serverURL: String, platform: String) async {
+        guard let token = SelfHostedConfig.widgetPushToken,
+              SelfHostedConfig.isPaired(serverURL: serverURL) else {
+            return
+        }
+        try? await registerWidgetToken(serverURL: serverURL, pushToken: token, platform: platform, vins: nil)
     }
 
     // MARK: Core HTTP Plumbing
 
     private nonisolated static func authedRequest<Body: Encodable, Response: Decodable>(
+        serverURL: String,
         path: String,
         method: String,
         body: Body?,
         timeout: TimeInterval = 30
     ) async throws -> Response {
-        let baseURL = SelfHostedConfig.serverURL
-        guard !baseURL.isEmpty, let token = SelfHostedConfig.deviceToken else {
+        let normalized = SelfHostedConfig.normalizeURL(serverURL)
+        guard !normalized.isEmpty, let token = SelfHostedConfig.deviceToken(for: normalized) else {
             throw APIError.invalidCredentials("Self-hosted server is not paired", apiName: "SelfHosted")
         }
         return try await request(
-            baseURL: baseURL,
+            baseURL: normalized,
             path: path,
             method: method,
             bearerToken: token,
@@ -790,31 +922,28 @@ enum SelfHostedClient {
 
 // MARK: - APIClientProtocol Drop-In Implementation
 
-/// Thin-client `APIClientProtocol` implementation that proxies all automaker
+/// Thin-client `APIClientProtocol` implementation that proxies automaker
 /// operations (including MFA SMS/email verification, vehicle polling, commands,
-/// EV trips, and surround view) through the user's self-hosted `BetterBlueServer`.
+/// EV trips, and surround view) through a specific self-hosted `BetterBlueServer`.
 @MainActor
 final class SelfHostedAPIClient: APIClientProtocol {
     private let configuration: APIClientConfiguration
+    private let serverURL: String
 
-    init(configuration: APIClientConfiguration) {
+    init(configuration: APIClientConfiguration, serverURL: String) {
         self.configuration = configuration
+        self.serverURL = SelfHostedConfig.normalizeURL(serverURL)
     }
 
     func optionalFeaturesSupported() -> [OptionalAPIFeature] {
-        // Delegate locally to BetterBlueKit so brand/region feature flags (MFA,
-        // surround view, EV trip types, charging schedule) match identically.
         (try? createBetterBlueKitAPIClient(configuration: configuration).optionalFeaturesSupported()) ?? []
     }
 
     func login() async throws -> AuthToken {
         let start = Date()
         do {
-            // Sync local credentials up to the server if present (secondary
-            // paired devices that pulled accounts from the server may have an
-            // empty local password and rely on the server's encrypted copy).
             if !configuration.password.isEmpty {
-                _ = try await SelfHostedClient.upsertAccount(SelfHostedAccountUpsertRequest(
+                _ = try await SelfHostedClient.upsertAccount(serverURL: serverURL, SelfHostedAccountUpsertRequest(
                     id: configuration.accountId,
                     brand: configuration.brand,
                     region: configuration.region,
@@ -827,7 +956,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
                 ))
             }
 
-            _ = try await SelfHostedClient.loginAccount(id: configuration.accountId)
+            _ = try await SelfHostedClient.loginAccount(serverURL: serverURL, id: configuration.accountId)
             logRequest(type: .login, path: "/v1/accounts/\(configuration.accountId.uuidString)/login", method: "POST", status: 200, error: nil, start: start)
             return AuthToken(
                 accessToken: "self-hosted",
@@ -843,7 +972,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
     func fetchVehicles(authToken: AuthToken) async throws -> [Vehicle] {
         let start = Date()
         do {
-            let summaries = try await SelfHostedClient.listVehicles(refresh: true)
+            let summaries = try await SelfHostedClient.listVehicles(serverURL: serverURL, refresh: true)
             let matched = summaries
                 .filter { $0.accountId == configuration.accountId }
                 .map(\.vehicle)
@@ -859,7 +988,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         let start = Date()
         let path = "/v1/vehicles/\(vehicle.vin)/status?cached=\(cached)"
         do {
-            let status = try await SelfHostedClient.fetchVehicleStatus(vin: vehicle.vin, cached: cached)
+            let status = try await SelfHostedClient.fetchVehicleStatus(serverURL: serverURL, vin: vehicle.vin, cached: cached)
             logRequest(type: .fetchVehicleStatus, path: path, method: "GET", status: 200, error: nil, vin: vehicle.vin, start: start)
             return status
         } catch {
@@ -872,7 +1001,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         let start = Date()
         let path = "/v1/vehicles/\(vehicle.vin)/commands"
         do {
-            _ = try await SelfHostedClient.sendCommand(vin: vehicle.vin, command: command)
+            _ = try await SelfHostedClient.sendCommand(serverURL: serverURL, vin: vehicle.vin, command: command)
             logRequest(type: .sendCommand, path: path, method: "POST", status: 200, error: nil, vin: vehicle.vin, start: start)
         } catch {
             logRequest(type: .sendCommand, path: path, method: "POST", status: nil, error: error.localizedDescription, vin: vehicle.vin, start: start)
@@ -881,19 +1010,19 @@ final class SelfHostedAPIClient: APIClientProtocol {
     }
 
     func fetchEVTripSummary(for vehicle: Vehicle, authToken: AuthToken) async throws -> [EVTripSummary]? {
-        try await SelfHostedClient.fetchEVTripSummary(vin: vehicle.vin)
+        try await SelfHostedClient.fetchEVTripSummary(serverURL: serverURL, vin: vehicle.vin)
     }
 
     func fetchEVTripInfo(for vehicle: Vehicle, authToken: AuthToken, date: Date) async throws -> [EVTripInfo]? {
-        try await SelfHostedClient.fetchEVTripInfo(vin: vehicle.vin, date: date)
+        try await SelfHostedClient.fetchEVTripInfo(serverURL: serverURL, vin: vehicle.vin, date: date)
     }
 
     func requestSurroundViewCapture(for vehicle: Vehicle, authToken: AuthToken) async throws {
-        try await SelfHostedClient.requestSurroundViewCapture(vin: vehicle.vin)
+        try await SelfHostedClient.requestSurroundViewCapture(serverURL: serverURL, vin: vehicle.vin)
     }
 
     func fetchSurroundViewCaptures(for vehicle: Vehicle, authToken: AuthToken) async throws -> [SurroundViewCapture] {
-        try await SelfHostedClient.fetchSurroundViewCaptures(vin: vehicle.vin)
+        try await SelfHostedClient.fetchSurroundViewCaptures(serverURL: serverURL, vin: vehicle.vin)
     }
 
     func fetchSurroundViewImagery(
@@ -901,7 +1030,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         vehicle: Vehicle,
         authToken: AuthToken
     ) async throws -> SurroundViewCapture {
-        try await SelfHostedClient.fetchSurroundViewImagery(vin: vehicle.vin, capture: capture)
+        try await SelfHostedClient.fetchSurroundViewImagery(serverURL: serverURL, vin: vehicle.vin, capture: capture)
     }
 
     func sendMFACode(xid: String, otpKey: String, method: MFAMethod) async throws {
@@ -909,6 +1038,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         let path = "/v1/accounts/\(configuration.accountId.uuidString)/mfa/send"
         do {
             try await SelfHostedClient.sendMFACode(
+                serverURL: serverURL,
                 accountId: configuration.accountId,
                 xid: xid,
                 otpKey: otpKey,
@@ -926,6 +1056,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         let path = "/v1/accounts/\(configuration.accountId.uuidString)/mfa/verify"
         do {
             let response = try await SelfHostedClient.verifyMFACode(
+                serverURL: serverURL,
                 accountId: configuration.accountId,
                 xid: xid,
                 otpKey: otpKey,
@@ -944,6 +1075,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         let path = "/v1/accounts/\(configuration.accountId.uuidString)/mfa/complete"
         do {
             _ = try await SelfHostedClient.completeMFALogin(
+                serverURL: serverURL,
                 accountId: configuration.accountId,
                 sid: sid,
                 rememberMeToken: rmToken
@@ -961,7 +1093,6 @@ final class SelfHostedAPIClient: APIClientProtocol {
     }
 
     func registerDevice() async throws -> String? {
-        // Server manages OEM device registration per account.
         configuration.deviceId
     }
 
@@ -975,7 +1106,7 @@ final class SelfHostedAPIClient: APIClientProtocol {
         start: Date
     ) {
         guard let sink = configuration.logSink else { return }
-        let fullURL = "\(SelfHostedConfig.serverURL)\(path)"
+        let fullURL = "\(serverURL)\(path)"
         let log = HTTPLog(
             timestamp: start,
             accountId: configuration.accountId,

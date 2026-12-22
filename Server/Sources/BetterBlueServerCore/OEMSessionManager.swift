@@ -27,6 +27,7 @@ public actor OEMSessionManager {
     private let clientProvider: any OEMClientProvider
     private let config: ServerConfig
     private let logger: Logger
+    private var statusUpdatedHandler: (@Sendable (String, VehicleStatus?, VehicleStatus, Date) async -> Void)?
 
     public init(
         store: SQLiteServerStore,
@@ -38,6 +39,12 @@ public actor OEMSessionManager {
         self.clientProvider = clientProvider
         self.config = config
         self.logger = logger
+    }
+
+    public func setStatusUpdatedHandler(
+        _ handler: (@Sendable (String, VehicleStatus?, VehicleStatus, Date) async -> Void)?
+    ) {
+        self.statusUpdatedHandler = handler
     }
 
     // MARK: - Accounts
@@ -284,7 +291,13 @@ public actor OEMSessionManager {
             return existingStatus
         }
 
+        let previousStatus = vehicleSummary.cachedStatus
         try await store.updateVehicleStatus(vin: vin, status: status, wasLivePoll: !cached, now: now)
+        if let handler = statusUpdatedHandler {
+            Task {
+                await handler(vin, previousStatus, status, now)
+            }
+        }
         return status
     }
 

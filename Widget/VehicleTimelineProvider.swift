@@ -152,8 +152,12 @@ struct VehicleTimelineProvider: AppIntentTimelineProvider {
         let lastUpdated = bbVehicle.lastUpdated ?? Date.distantPast
         let timeSinceLastUpdate = Date().timeIntervalSince(lastUpdated)
         let thirtyMinutesInSeconds: TimeInterval = 30 * 60
+        // Self-hosted accounts hit the user's fast server cache (and receive
+        // WidgetKit push updates when vehicle state changes), so always pull
+        // the latest snapshot from the server instead of waiting 30 minutes.
+        let isSelfHosted = account.activeSelfHostedServerURL != nil
 
-        if timeSinceLastUpdate < thirtyMinutesInSeconds {
+        if !isSelfHosted && timeSinceLastUpdate < thirtyMinutesInSeconds {
             BBLogger.info(
                 .app,
                 "Widget: Using fresh data for \(vehicleName) (updated \(Int(timeSinceLastUpdate / 60))m ago)"

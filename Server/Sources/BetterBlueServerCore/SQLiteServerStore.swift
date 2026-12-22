@@ -13,6 +13,7 @@ public enum ServerStoreError: Error, Sendable {
     case prepareFailed(String)
     case stepFailed(String)
     case notFound(String)
+    case invalidInput(String)
 }
 
 private let serverSQLiteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -135,6 +136,14 @@ public actor SQLiteServerStore {
                 completed_at REAL,
                 reason TEXT,
                 live_activity_push_token TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS widget_push_tokens (
+                push_token TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                vins_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
             );
             """)
     }
@@ -263,7 +272,11 @@ public actor SQLiteServerStore {
         sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970)
         bindText(stmt, 2, id.uuidString)
         try stepDone(stmt)
-        return sqlite3_changes(db) > 0
+        let revoked = sqlite3_changes(db) > 0
+        if revoked {
+            try? deleteWidgetTokens(forDeviceId: id)
+        }
+        return revoked
     }
 
     public func setDevicePushToStartToken(deviceId: UUID, token: String) throws {
@@ -271,6 +284,13 @@ public actor SQLiteServerStore {
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, token)
         bindText(stmt, 2, deviceId.uuidString)
+        try stepDone(stmt)
+    }
+
+    public func clearDevicePushToStartToken(deviceId: UUID) throws {
+        let stmt = try prepare("UPDATE devices SET push_to_start_token = NULL WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, deviceId.uuidString)
         try stepDone(stmt)
     }
 
@@ -540,6 +560,18 @@ public actor SQLiteServerStore {
     // MARK: - Live Activity Registrations
 
     public func upsertLiveActivity(_ reg: LiveActivityRegistration) throws {
+        // Replace any stale token for the same (device, vin) since BetterBlue runs at most
+        // one Live Activity per vehicle on a device at a time.
+        let prune = try prepare("""
+            DELETE FROM live_activity_registrations
+            WHERE device_id = ? AND vin = ? AND push_token != ?;
+            """)
+        defer { sqlite3_finalize(prune) }
+        bindText(prune, 1, reg.deviceId.uuidString)
+        bindText(prune, 2, reg.vin)
+        bindText(prune, 3, reg.pushToken)
+        try stepDone(prune)
+
         let stmt = try prepare("""
             INSERT INTO live_activity_registrations (
                 push_token, device_id, vin, account_id, activity_type,
@@ -629,6 +661,73 @@ public actor SQLiteServerStore {
         sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 2, now.timeIntervalSince1970)
         bindText(stmt, 3, pushToken)
+        try stepDone(stmt)
+    }
+
+    // MARK: - Widget Push Registrations
+
+    public func upsertWidgetToken(_ reg: WidgetRegistration) throws {
+        let vinsData = try jsonEncoder.encode(reg.vins)
+        let vinsJSON = String(data: vinsData, encoding: .utf8) ?? "[]"
+        let stmt = try prepare("""
+            INSERT INTO widget_push_tokens (push_token, device_id, platform, vins_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(push_token) DO UPDATE SET
+                device_id = excluded.device_id,
+                platform = excluded.platform,
+                vins_json = excluded.vins_json,
+                updated_at = excluded.updated_at;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, reg.pushToken)
+        bindText(stmt, 2, reg.deviceId.uuidString)
+        bindText(stmt, 3, reg.platform)
+        bindText(stmt, 4, vinsJSON)
+        sqlite3_bind_double(stmt, 5, reg.updatedAt.timeIntervalSince1970)
+        try stepDone(stmt)
+    }
+
+    public func listWidgetTokens(matchingVIN vin: String? = nil) throws -> [WidgetRegistration] {
+        let stmt = try prepare("""
+            SELECT w.push_token, w.device_id, w.platform, w.vins_json, w.updated_at
+            FROM widget_push_tokens w
+            INNER JOIN devices d ON d.id = w.device_id
+            WHERE d.revoked_at IS NULL;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        var out: [WidgetRegistration] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let pushToken = columnText(stmt, 0),
+                  let deviceIdStr = columnText(stmt, 1),
+                  let deviceId = UUID(uuidString: deviceIdStr),
+                  let platform = columnText(stmt, 2),
+                  let vinsJSON = columnText(stmt, 3) else { continue }
+            let vins = (try? jsonDecoder.decode([String].self, from: Data(vinsJSON.utf8))) ?? []
+            if let vin, !vins.isEmpty, !vins.contains(vin) {
+                continue
+            }
+            out.append(WidgetRegistration(
+                pushToken: pushToken,
+                deviceId: deviceId,
+                platform: platform,
+                vins: vins,
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+            ))
+        }
+        return out
+    }
+
+    public func deleteWidgetToken(_ pushToken: String) throws {
+        let stmt = try prepare("DELETE FROM widget_push_tokens WHERE push_token = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, pushToken)
+        try stepDone(stmt)
+    }
+
+    public func deleteWidgetTokens(forDeviceId deviceId: UUID) throws {
+        let stmt = try prepare("DELETE FROM widget_push_tokens WHERE device_id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, deviceId.uuidString)
         try stepDone(stmt)
     }
 

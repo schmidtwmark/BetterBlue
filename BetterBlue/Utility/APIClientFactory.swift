@@ -12,6 +12,7 @@ import SwiftData
 struct APIClientFactoryConfiguration {
     let apiConfiguration: APIClientConfiguration
     let modelContext: ModelContext
+    let selfHostedServerURL: String?
     init(
         region: Region,
         brand: Brand,
@@ -24,6 +25,7 @@ struct APIClientFactoryConfiguration {
         logSink: HTTPLogSink? = nil,
         rememberMeToken: String? = nil,
         deviceId: String? = nil,
+        selfHostedServerURL: String? = nil,
         onRememberMeTokenRotated: (@MainActor @Sendable (String) -> Void)? = nil,
         onRefreshTokenRotated: (@MainActor @Sendable (String) -> Void)? = nil
     ) {
@@ -42,6 +44,7 @@ struct APIClientFactoryConfiguration {
             onRefreshTokenRotated: onRefreshTokenRotated
         )
         self.modelContext = modelContext
+        self.selfHostedServerURL = selfHostedServerURL
     }
 }
 
@@ -64,10 +67,13 @@ func createAPIClient(configuration: APIClientFactoryConfiguration) throws -> any
         return CachedAPIClient(underlyingClient: underlyingClient)
     }
 
-    // Route real accounts through the user's self-hosted BetterBlueServer when paired.
-    if SelfHostedConfig.isConfigured {
-        BBLogger.info(.api, "APIClientFactory: Creating SelfHosted API client for \(effectiveBrand.displayName) (\(configuration.apiConfiguration.region.rawValue))")
-        let underlyingClient = SelfHostedAPIClient(configuration: configuration.apiConfiguration)
+    // Route this account through its paired self-hosted BetterBlueServer when configured.
+    if let serverURL = configuration.selfHostedServerURL, SelfHostedConfig.isPaired(serverURL: serverURL) {
+        BBLogger.info(.api, "APIClientFactory: Creating SelfHosted API client for \(effectiveBrand.displayName) (\(configuration.apiConfiguration.region.rawValue)) via \(SelfHostedConfig.displayHost(for: serverURL))")
+        let underlyingClient = SelfHostedAPIClient(
+            configuration: configuration.apiConfiguration,
+            serverURL: serverURL
+        )
         return CachedAPIClient(underlyingClient: underlyingClient)
     }
 

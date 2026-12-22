@@ -3,11 +3,9 @@
 //  BetterBlue
 //
 //  Automatic iPhone <-> Apple Watch self-hosted server pairing over
-//  WatchConnectivity. The iPhone mints a dedicated, independently revocable
-//  Bearer token for the Watch (via POST /v1/invites + POST /v1/pair) and
-//  delivers it over WCSession applicationContext so the Watch pairs with zero
-//  typing, works even if the Watch was asleep during iPhone pairing, and
-//  automatically unpairs if the iPhone disconnects.
+//  WatchConnectivity. For each paired self-hosted server on the iPhone, mints a
+//  dedicated, independently revocable Bearer token for the Watch and delivers
+//  the full set of paired servers via WCSession applicationContext.
 //
 
 import BetterBlueKit
@@ -31,6 +29,7 @@ final class WatchPairingSync: NSObject {
 
     private enum PayloadKey {
         static let action = "action"
+        static let servers = "servers"
         static let serverURL = "serverURL"
         static let deviceId = "deviceId"
         static let deviceToken = "deviceToken"
@@ -66,8 +65,8 @@ final class WatchPairingSync: NSObject {
         #endif
     }
 
-    /// Mints a dedicated Apple Watch token (when paired) or sends an unpair
-    /// signal (when disconnected) over WatchConnectivity.
+    /// Syncs all paired self-hosted servers from iPhone to Apple Watch (or sends
+    /// an unpair signal when no servers remain paired).
     @discardableResult
     func syncToWatch(force: Bool = false) async -> String? {
         #if canImport(WatchConnectivity)
@@ -83,61 +82,71 @@ final class WatchPairingSync: NSObject {
             return nil
         }
 
-        if SelfHostedConfig.isConfigured {
-            let serverURL = SelfHostedConfig.serverURL
-            if !force,
-               SelfHostedConfig.pairedWatchServerURL == serverURL,
-               SelfHostedConfig.pairedWatchDeviceId != nil {
-                return nil
-            }
-
-            do {
-                if let oldWatchId = SelfHostedConfig.pairedWatchDeviceId {
-                    try? await SelfHostedClient.revokeDevice(id: oldWatchId)
-                }
-
-                let invite = try await SelfHostedClient.createInvite()
-                let watchPair = try await SelfHostedClient.pairSecondaryDevice(
-                    serverURL: serverURL,
-                    token: invite.inviteToken,
-                    deviceName: "Apple Watch",
-                    platform: "watchOS"
-                )
-
-                SelfHostedConfig.pairedWatchDeviceId = watchPair.deviceId
-                SelfHostedConfig.pairedWatchServerURL = serverURL
-
-                let payload: [String: Any] = [
-                    PayloadKey.action: "pair",
-                    PayloadKey.serverURL: serverURL,
-                    PayloadKey.deviceId: watchPair.deviceId.uuidString,
-                    PayloadKey.deviceToken: watchPair.deviceToken,
-                    PayloadKey.liveActivityKey: watchPair.liveActivityEncryptionKey,
-                    PayloadKey.serverVersion: watchPair.serverVersion,
-                    PayloadKey.updatedAt: Date().timeIntervalSince1970
-                ]
-                try session.updateApplicationContext(payload)
-                if session.isReachable {
-                    session.sendMessage(payload, replyHandler: nil) { error in
-                        BBLogger.warning(.app, "WatchPairingSync: live sendMessage failed (context queued): \(error)")
-                    }
-                }
-                BBLogger.info(.app, "WatchPairingSync: synced dedicated token \(watchPair.deviceId.uuidString.prefix(8)) to Apple Watch")
-                return "Synced self-hosted server to Apple Watch."
-            } catch {
-                BBLogger.error(.app, "WatchPairingSync: failed syncing to Apple Watch: \(error)")
-                return nil
-            }
-        } else {
+        let paired = SelfHostedConfig.pairedServers.filter { SelfHostedConfig.isPaired(serverURL: $0.serverURL) }
+        if paired.isEmpty {
             let payload: [String: Any] = [
-                PayloadKey.action: "unpair",
+                PayloadKey.action: "syncServers",
+                PayloadKey.servers: [[String: Any]](),
                 PayloadKey.updatedAt: Date().timeIntervalSince1970
             ]
             try? session.updateApplicationContext(payload)
             if session.isReachable {
                 session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
             }
-            BBLogger.info(.app, "WatchPairingSync: sent unpair signal to Apple Watch")
+            BBLogger.info(.app, "WatchPairingSync: sent empty server sync to Apple Watch")
+            return nil
+        }
+
+        // Skip minting new tokens if every server already has a Watch device ID and !force.
+        if !force && paired.allSatisfy({ $0.pairedWatchDeviceId != nil }) {
+            return nil
+        }
+
+        var serverPayloads: [[String: Any]] = []
+        for record in paired {
+            let serverURL = record.serverURL
+            do {
+                if let oldWatchId = record.pairedWatchDeviceId {
+                    try? await SelfHostedClient.revokeDevice(serverURL: serverURL, id: oldWatchId)
+                }
+                let invite = try await SelfHostedClient.createInvite(serverURL: serverURL)
+                let watchPair = try await SelfHostedClient.pairSecondaryDevice(
+                    serverURL: serverURL,
+                    token: invite.inviteToken,
+                    deviceName: "Apple Watch",
+                    platform: "watchOS"
+                )
+                SelfHostedConfig.setPairedWatchDeviceId(watchPair.deviceId, for: serverURL)
+                serverPayloads.append([
+                    PayloadKey.serverURL: serverURL,
+                    PayloadKey.deviceId: watchPair.deviceId.uuidString,
+                    PayloadKey.deviceToken: watchPair.deviceToken,
+                    PayloadKey.liveActivityKey: watchPair.liveActivityEncryptionKey,
+                    PayloadKey.serverVersion: watchPair.serverVersion
+                ])
+                BBLogger.info(.app, "WatchPairingSync: minted Watch token \(watchPair.deviceId.uuidString.prefix(8)) for \(SelfHostedConfig.displayHost(for: serverURL))")
+            } catch {
+                BBLogger.error(.app, "WatchPairingSync: failed syncing \(serverURL) to Watch: \(error)")
+            }
+        }
+
+        guard !serverPayloads.isEmpty else { return nil }
+
+        let payload: [String: Any] = [
+            PayloadKey.action: "syncServers",
+            PayloadKey.servers: serverPayloads,
+            PayloadKey.updatedAt: Date().timeIntervalSince1970
+        ]
+        do {
+            try session.updateApplicationContext(payload)
+            if session.isReachable {
+                session.sendMessage(payload, replyHandler: nil) { error in
+                    BBLogger.warning(.app, "WatchPairingSync: live sendMessage failed (context queued): \(error)")
+                }
+            }
+            return "Synced self-hosted server to Apple Watch."
+        } catch {
+            BBLogger.error(.app, "WatchPairingSync: updateApplicationContext failed: \(error)")
             return nil
         }
         #else
@@ -147,7 +156,7 @@ final class WatchPairingSync: NSObject {
     #endif
 
     #if os(watchOS)
-    /// Asks the paired iPhone to push its current self-hosted pairing state.
+    /// Asks the paired iPhone to push its current self-hosted server pairings.
     func requestSyncFromPhone() {
         #if canImport(WatchConnectivity)
         guard WCSession.isSupported() else { return }
@@ -171,34 +180,64 @@ final class WatchPairingSync: NSObject {
         guard let action = payload[PayloadKey.action] as? String else { return }
 
         switch action {
+        case "syncServers":
+            let entries = (payload[PayloadKey.servers] as? [[String: Any]]) ?? []
+            var incomingURLs = Set<String>()
+            for entry in entries {
+                guard let serverURL = entry[PayloadKey.serverURL] as? String,
+                      let deviceIdStr = entry[PayloadKey.deviceId] as? String,
+                      let deviceId = UUID(uuidString: deviceIdStr),
+                      let deviceToken = entry[PayloadKey.deviceToken] as? String,
+                      let liveActivityKey = entry[PayloadKey.liveActivityKey] as? String else {
+                    continue
+                }
+                let normalized = SelfHostedConfig.normalizeURL(serverURL)
+                incomingURLs.insert(normalized)
+                do {
+                    try SelfHostedConfig.savePairing(
+                        serverURL: normalized,
+                        deviceId: deviceId,
+                        deviceToken: deviceToken,
+                        liveActivityEncryptionKey: liveActivityKey,
+                        serverVersion: entry[PayloadKey.serverVersion] as? String
+                    )
+                } catch {
+                    BBLogger.error(.app, "WatchPairingSync: failed saving Watch pairing for \(normalized): \(error)")
+                }
+            }
+            for existing in SelfHostedConfig.pairedServerURLs where !incomingURLs.contains(existing) {
+                SelfHostedConfig.clearPairing(for: existing)
+            }
+            let syncedURLs = Array(incomingURLs)
+            Task {
+                for url in syncedURLs {
+                    await SelfHostedClient.syncCachedWidgetToken(to: url, platform: "watchos")
+                }
+            }
+            invalidateWatchAccountsAndReload()
+            BBLogger.info(.app, "WatchPairingSync: synced \(incomingURLs.count) self-hosted server(s) to Apple Watch")
+
         case "pair":
+            // Legacy single-server payload compatibility
             guard let serverURL = payload[PayloadKey.serverURL] as? String,
                   let deviceIdStr = payload[PayloadKey.deviceId] as? String,
                   let deviceId = UUID(uuidString: deviceIdStr),
                   let deviceToken = payload[PayloadKey.deviceToken] as? String,
                   let liveActivityKey = payload[PayloadKey.liveActivityKey] as? String else {
-                BBLogger.warning(.app, "WatchPairingSync: received incomplete pair payload")
                 return
             }
-            let serverVersion = payload[PayloadKey.serverVersion] as? String
-            do {
-                try SelfHostedConfig.savePairing(
-                    serverURL: serverURL,
-                    deviceId: deviceId,
-                    deviceToken: deviceToken,
-                    liveActivityEncryptionKey: liveActivityKey,
-                    serverVersion: serverVersion
-                )
-                invalidateWatchAccountsAndReload()
-                BBLogger.info(.app, "WatchPairingSync: paired Apple Watch with \(serverURL)")
-            } catch {
-                BBLogger.error(.app, "WatchPairingSync: failed saving Watch pairing: \(error)")
-            }
+            try? SelfHostedConfig.savePairing(
+                serverURL: serverURL,
+                deviceId: deviceId,
+                deviceToken: deviceToken,
+                liveActivityEncryptionKey: liveActivityKey,
+                serverVersion: payload[PayloadKey.serverVersion] as? String
+            )
+            invalidateWatchAccountsAndReload()
 
         case "unpair":
-            SelfHostedConfig.clearPairing()
+            SelfHostedConfig.clearAllPairings()
             invalidateWatchAccountsAndReload()
-            BBLogger.info(.app, "WatchPairingSync: unpaired Apple Watch")
 
         default:
             break
@@ -239,13 +278,13 @@ extension WatchPairingSync: WCSessionDelegate {
             if !context.isEmpty {
                 self.applyIncomingPayload(context)
             }
-            if !SelfHostedConfig.isConfigured && isReachable {
+            if !SelfHostedConfig.hasAnyPairedServer && isReachable {
                 self.requestSyncFromPhone()
             }
         }
         #elseif os(iOS)
         Task { @MainActor in
-            if SelfHostedConfig.isConfigured {
+            if SelfHostedConfig.hasAnyPairedServer {
                 _ = await self.syncToWatch(force: false)
             }
         }
@@ -261,7 +300,7 @@ extension WatchPairingSync: WCSessionDelegate {
 
     nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
         Task { @MainActor in
-            if SelfHostedConfig.isConfigured {
+            if SelfHostedConfig.hasAnyPairedServer {
                 _ = await self.syncToWatch(force: false)
             }
         }

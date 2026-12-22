@@ -15,8 +15,11 @@ struct WatchVehicleSettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var appSettings = AppSettings.shared
     @State private var showingDiagnostics = false
-    @State private var selfHostedConnected = SelfHostedConfig.isConfigured
-    @State private var selfHostedURL = SelfHostedConfig.serverURL
+    @State private var selfHostedRefreshTick = 0
+
+    private var activeServerURL: String? {
+        currentVehicle.account?.activeSelfHostedServerURL
+    }
 
     // Get the latest vehicle from the query
     @Query private var allVehicles: [BBVehicle]
@@ -96,14 +99,23 @@ struct WatchVehicleSettingsView: View {
                 }
 
                 Section("Server") {
+                    let _ = selfHostedRefreshTick
                     HStack {
                         Text("Mode")
                         Spacer()
-                        Text(selfHostedConnected ? "Self-Hosted" : "Direct")
-                            .foregroundStyle(selfHostedConnected ? .green : .secondary)
+                        if activeServerURL != nil {
+                            Text("Self-Hosted")
+                                .foregroundStyle(.green)
+                        } else if currentVehicle.account?.needsSelfHostedPairingOnThisDevice == true {
+                            Text("Pair Needed")
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Direct")
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    if selfHostedConnected, let host = URL(string: selfHostedURL)?.host {
-                        Text(host)
+                    if let url = activeServerURL ?? currentVehicle.account?.normalizedSelfHostedServerURL {
+                        Text(SelfHostedConfig.displayHost(for: url))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -128,9 +140,8 @@ struct WatchVehicleSettingsView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .selfHostedConfigChanged)) { _ in
-            selfHostedConnected = SelfHostedConfig.isConfigured
-            selfHostedURL = SelfHostedConfig.serverURL
-        }
+                selfHostedRefreshTick += 1
+            }
         .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -21,9 +21,9 @@ struct MainView: View {
     ) private var displayedVehicles: [BBVehicle]
 
     @State private var showingSettings = false
-    @State private var showingSelfHostedPairing = false
+    @State private var pairingAccountForSheet: BBAccount?
     @State private var pendingSelfHostedPairing: SelfHostedPairingPayload?
-    @State private var needsSelfHostedPairingBanner = SelfHostedConfig.needsPairingOnThisDevice
+    @State private var selfHostedRefreshTick = 0
     /// Hoisted from `EmptyAccountsView` so the "Add Account" sheet
     /// survives brief scenePhase flips (Password autofill, screenshot
     /// capture, etc.) that unmount the empty-state view via the
@@ -470,28 +470,35 @@ struct MainView: View {
                         }
                 }
             }
-            .sheet(isPresented: $showingSelfHostedPairing, onDismiss: {
-                needsSelfHostedPairingBanner = SelfHostedConfig.needsPairingOnThisDevice
-            }) {
+            .sheet(item: $pairingAccountForSheet, onDismiss: {
+                selfHostedRefreshTick += 1
+            }) { account in
                 NavigationStack {
-                    SelfHostedServerView(prefillURL: SelfHostedConfig.iCloudHintServerURL)
+                    SelfHostedServerView(account: account)
                         .toolbar {
                             ToolbarItem(placement: .topBarLeading) {
-                                Button("Done") { showingSelfHostedPairing = false }
+                                Button("Done") { pairingAccountForSheet = nil }
                             }
                         }
                 }
             }
             .sheet(item: $pendingSelfHostedPairing, onDismiss: {
-                needsSelfHostedPairingBanner = SelfHostedConfig.needsPairingOnThisDevice
+                selfHostedRefreshTick += 1
             }) { payload in
+                let matchedAccount = accounts.first {
+                    $0.normalizedSelfHostedServerURL == SelfHostedConfig.normalizeURL(payload.serverURL)
+                }
                 NavigationStack {
-                    SelfHostedServerView(prefillURL: payload.serverURL, prefillToken: payload.token)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button("Done") { pendingSelfHostedPairing = nil }
-                            }
+                    SelfHostedServerView(
+                        account: matchedAccount,
+                        prefillURL: payload.serverURL,
+                        prefillToken: payload.token
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Done") { pendingSelfHostedPairing = nil }
                         }
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openSelfHostedPairing)) { notification in
@@ -500,10 +507,7 @@ struct MainView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .selfHostedConfigChanged)) { _ in
-                needsSelfHostedPairingBanner = SelfHostedConfig.needsPairingOnThisDevice
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
-                needsSelfHostedPairingBanner = SelfHostedConfig.needsPairingOnThisDevice
+                selfHostedRefreshTick += 1
             }
             // MFA verify sheet attached at this layer (alongside the
             // other hoisted sheets) so it stays presented across the
@@ -621,7 +625,6 @@ struct MainView: View {
                     EmptyAccountsView(
                         transition: transition,
                         showingAddAccount: $showingAddAccount,
-                        showingSelfHostedPairing: $showingSelfHostedPairing,
                         showingTroubleshooting: $showingTroubleshooting
                     )
                 } else if displayedVehicles.isEmpty || lastError != nil {
@@ -635,8 +638,9 @@ struct MainView: View {
                     // the vehicle sheet over this map.
                     vehicleMap
                         .overlay(alignment: .top) {
-                            if needsSelfHostedPairingBanner {
-                                selfHostedPairingBanner
+                            let _ = selfHostedRefreshTick
+                            if let unpairedAccount = unpairedSelfHostedAccount {
+                                selfHostedPairingBanner(for: unpairedAccount)
                                     .padding(.horizontal, 16)
                                     .padding(.top, 8)
                             }
@@ -645,30 +649,35 @@ struct MainView: View {
         }
     }
 
-    private var selfHostedPairingBanner: some View {
-        HStack(spacing: 10) {
+    private var unpairedSelfHostedAccount: BBAccount? {
+        accounts.first { account in
+            guard let url = account.normalizedSelfHostedServerURL else { return false }
+            return !SelfHostedConfig.isPaired(serverURL: url) && !SelfHostedConfig.isPromptDismissed(for: url)
+        }
+    }
+
+    private func selfHostedPairingBanner(for account: BBAccount) -> some View {
+        let serverURL = account.normalizedSelfHostedServerURL ?? ""
+        return HStack(spacing: 10) {
             Image(systemName: "server.rack")
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Self-Hosted Server Active")
+                Text("\(account.brandEnum.displayName) Uses Self-Hosted Server")
                     .font(.caption.weight(.semibold))
-                if let hint = SelfHostedConfig.iCloudHintServerURL,
-                   let host = URL(string: hint)?.host {
-                    Text("Pair this device with \(host)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Text("Pair this device with \(SelfHostedConfig.displayHost(for: serverURL))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer(minLength: 4)
             Button("Pair") {
-                showingSelfHostedPairing = true
+                pairingAccountForSheet = account
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.mini)
             Button {
-                SelfHostedConfig.dismissedICloudHintURL = SelfHostedConfig.iCloudHintServerURL
-                needsSelfHostedPairingBanner = false
+                SelfHostedConfig.markPromptDismissed(for: serverURL)
+                selfHostedRefreshTick += 1
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))

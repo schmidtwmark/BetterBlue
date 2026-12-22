@@ -1166,95 +1166,6 @@ struct GetDirectionsToVehicleIntent: AppIntent {
     }
 }
 
-// MARK: - Self-Hosted Walk-Away Lock Intents
-
-struct ScheduleDelayedLockIntent: AppIntent {
-    static let title: LocalizedStringResource = "Schedule Delayed Lock"
-    static let description = IntentDescription(
-        "Ask your self-hosted BetterBlueServer to lock your vehicle after a delay, checking that doors are closed and the car isn't already locked."
-    )
-    static let openAppWhenRun: Bool = false
-
-    @Parameter(
-        title: "Vehicle",
-        description: "Select the vehicle to lock"
-    )
-    var vehicle: VehicleEntity?
-
-    @Parameter(
-        title: "Delay (Seconds)",
-        description: "How many seconds to wait before locking",
-        default: 120
-    )
-    var delaySeconds: Int
-
-    @Parameter(
-        title: "Require Doors Closed",
-        description: "Skip locking if any door, trunk, or hood is open",
-        default: true
-    )
-    var requireDoorsClosed: Bool
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        guard SelfHostedConfig.isConfigured else {
-            throw IntentError.selfHostedServerRequired
-        }
-        guard let vehicle else {
-            throw IntentError.noVehicleSelected
-        }
-
-        let clampedDelay = max(5, min(delaySeconds, 24 * 3600))
-        _ = try await SelfHostedClient.scheduleDelayedCommand(
-            vin: vehicle.vin,
-            command: .lock,
-            delaySeconds: clampedDelay,
-            skipIfAlreadyLocked: true,
-            requireDoorsClosed: requireDoorsClosed,
-            label: "Walk-Away Lock"
-        )
-        return .result(
-            dialog: "Scheduled lock for \(vehicle.displayName) in \(clampedDelay) seconds."
-        )
-    }
-}
-
-struct CancelDelayedLockIntent: AppIntent {
-    static let title: LocalizedStringResource = "Cancel Pending Lock"
-    static let description = IntentDescription(
-        "Cancel any pending Walk-Away Lock or delayed lock scheduled on your self-hosted BetterBlueServer."
-    )
-    static let openAppWhenRun: Bool = false
-
-    @Parameter(
-        title: "Vehicle",
-        description: "Optionally limit cancellation to one vehicle"
-    )
-    var vehicle: VehicleEntity?
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        guard SelfHostedConfig.isConfigured else {
-            throw IntentError.selfHostedServerRequired
-        }
-
-        let jobs = try await SelfHostedClient.listDelayedJobs(includeCompleted: false)
-        let matching = jobs.filter { job in
-            job.status == .pending
-                && job.command.action == .lock
-                && (vehicle == nil || job.vin == vehicle?.vin)
-        }
-        guard !matching.isEmpty else {
-            return .result(dialog: "No pending delayed lock to cancel.")
-        }
-        for job in matching {
-            _ = try await SelfHostedClient.cancelDelayedJob(id: job.id)
-        }
-        let suffix = matching.count == 1 ? "" : "s"
-        return .result(dialog: "Cancelled \(matching.count) pending lock\(suffix).")
-    }
-}
-
 // MARK: - Intent Errors
 
 enum IntentError: Swift.Error, LocalizedError {
@@ -1268,7 +1179,6 @@ enum IntentError: Swift.Error, LocalizedError {
     case noSurroundViewCaptures
     case locationUnavailable
     case chargingScheduleUnsupported
-    case selfHostedServerRequired
 
     var errorDescription: String? {
         switch self {
@@ -1293,8 +1203,6 @@ enum IntentError: Swift.Error, LocalizedError {
             "This vehicle hasn't reported a location yet — refresh its status and try again"
         case .chargingScheduleUnsupported:
             "Charging schedules aren't supported for this vehicle"
-        case .selfHostedServerRequired:
-            "Pair with a self-hosted BetterBlueServer in Settings first to use server-side delayed lock"
         }
     }
 }

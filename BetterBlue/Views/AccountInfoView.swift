@@ -38,6 +38,7 @@ struct AccountInfoView: View {
     /// only the "into" direction needs the consent step.
     @State private var showingRefreshTokenInfo: Bool = false
     @State private var successDismissTask: Task<Void, Never>?
+    @State private var selfHostedRefreshTick = 0
     @Namespace private var fallbackTransition
 
     /// Refresh-token auth is a Hyundai EU feature only. Gates both the
@@ -152,6 +153,44 @@ struct AccountInfoView: View {
                 }
             }
 
+            if account.brandEnum != .fake {
+                Section {
+                    let _ = selfHostedRefreshTick
+                    NavigationLink {
+                        SelfHostedServerView(account: account)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label("Server Settings", systemImage: "server.rack")
+                                if let serverURL = account.normalizedSelfHostedServerURL {
+                                    Text(SelfHostedConfig.displayHost(for: serverURL))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if account.activeSelfHostedServerURL != nil {
+                                Text("Self-Hosted")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else if account.needsSelfHostedPairingOnThisDevice {
+                                Text("Pair Needed")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("Direct")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Connection")
+                } footer: {
+                    Text("Connect directly to \(account.brandEnum.displayName) or route this account through your own BetterBlueServer.")
+                }
+            }
+
             // Session reset — recovers from a stale token without
             // re-adding the account. (The Hyundai Canada connection
             // picker that used to live here went away when the Canada
@@ -242,6 +281,9 @@ struct AccountInfoView: View {
         }
         .navigationTitle("Account Info")
         .navigationBarTitleDisplayMode(.inline)
+        .onReceive(NotificationCenter.default.publisher(for: .selfHostedConfigChanged)) { _ in
+            selfHostedRefreshTick += 1
+        }
         .disabled(isLoading)
         .overlay {
             if isLoading {

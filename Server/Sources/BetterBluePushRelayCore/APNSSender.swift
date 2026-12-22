@@ -41,6 +41,11 @@ public protocol APNSSender: Sendable {
         expiryEpochSeconds: Int
     ) async -> APNSSendResult
 
+    func sendWidgetUpdate(
+        deviceToken: String,
+        isWatchOS: Bool
+    ) async -> APNSSendResult
+
     func shutdown() async throws
 }
 
@@ -183,6 +188,24 @@ public final class LiveAPNSSender: APNSSender, Sendable {
         }
         do {
             _ = try await client.sendLiveActivityNotification(notification, deviceToken: deviceToken)
+            return .sent
+        } catch {
+            return classifyError(error)
+        }
+    }
+
+    public func sendWidgetUpdate(
+        deviceToken: String,
+        isWatchOS: Bool
+    ) async -> APNSSendResult {
+        guard let client else { return .notConfigured }
+        let appID = isWatchOS ? "\(bundleID).watchkitapp" : bundleID
+        let notification = APNSWidgetsNotification(appID: appID)
+        do {
+            _ = try await client.sendWidgetsNotification(
+                notification: notification,
+                deviceToken: deviceToken
+            )
             return .sent
         } catch {
             return classifyError(error)

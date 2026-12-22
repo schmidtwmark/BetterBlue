@@ -11,6 +11,43 @@ import SwiftData
 import SwiftUI
 import WidgetKit
 
+// MARK: - iOS 26 WidgetKit Push Handler
+
+@available(iOS 26.0, *)
+struct VehicleWidgetPushHandler: WidgetPushHandler {
+    init() {}
+
+    func pushTokenDidChange(_ pushInfo: WidgetPushInfo, widgets: [WidgetInfo]) {
+        let tokenHex = pushInfo.token.map { String(format: "%02x", $0) }.joined()
+        guard !tokenHex.isEmpty else { return }
+        SelfHostedConfig.widgetPushToken = tokenHex
+
+        let pairedServers = SelfHostedConfig.pairedServerURLs.filter {
+            SelfHostedConfig.isPaired(serverURL: $0)
+        }
+        guard !pairedServers.isEmpty else { return }
+
+        let hasActiveWidgets = !widgets.isEmpty
+        Task {
+            for serverURL in pairedServers {
+                if hasActiveWidgets {
+                    try? await SelfHostedClient.registerWidgetToken(
+                        serverURL: serverURL,
+                        pushToken: tokenHex,
+                        platform: "ios",
+                        vins: nil
+                    )
+                } else {
+                    try? await SelfHostedClient.unregisterWidgetToken(
+                        serverURL: serverURL,
+                        pushToken: tokenHex
+                    )
+                }
+            }
+        }
+    }
+}
+
 struct BetterBlueWidget: Widget {
     let kind: String = "BetterBlueWidget"
 
@@ -29,6 +66,7 @@ struct BetterBlueWidget: Widget {
         .configurationDisplayName("Vehicle Control")
         .description("Quick controls for your vehicle. Use Edit Widget to select a different vehicle.")
         .supportedFamilies([.systemSmall, .systemMedium])
+        .pushHandler(VehicleWidgetPushHandler.self)
     }
 }
 
@@ -46,6 +84,7 @@ struct BetterBlueLockScreenWidget: Widget {
         .configurationDisplayName("Vehicle Percentage")
         .description("Battery or fuel ring with the percentage. The rectangular size adds the vehicle name and range.")
         .supportedFamilies([.accessoryCircular, .accessoryRectangular])
+        .pushHandler(VehicleWidgetPushHandler.self)
     }
 }
 
@@ -67,6 +106,7 @@ struct BetterBlueLockScreenRangeWidget: Widget {
         .configurationDisplayName("Vehicle Range")
         .description("Battery or fuel ring with the remaining range.")
         .supportedFamilies([.accessoryCircular])
+        .pushHandler(VehicleWidgetPushHandler.self)
     }
 }
 

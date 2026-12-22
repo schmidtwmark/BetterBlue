@@ -73,11 +73,36 @@ struct WatchComplicationProvider: TimelineProvider {
     private func fetchEntry() async -> WatchComplicationEntry {
         do {
             let modelContainer = try sharedBackgroundModelContainer()
-            return try Self.entry(in: ModelContext(modelContainer))
+            let context = ModelContext(modelContainer)
+            // If the displayed vehicle's account uses a paired self-hosted server,
+            // pull its fast cached snapshot so push-triggered Watch complication
+            // reloads immediately reflect server-side state changes.
+            if let vehicle = try Self.selectedVehicle(in: context),
+               let serverURL = vehicle.account?.activeSelfHostedServerURL,
+               let status = try? await SelfHostedClient.fetchVehicleStatus(
+                   serverURL: serverURL,
+                   vin: vehicle.vin,
+                   cached: true
+               ) {
+                vehicle.updateStatus(with: status)
+                try? context.save()
+            }
+            return try Self.entry(in: context)
         } catch {
             BBLogger.error(.app, "WatchComplicationProvider: \(error)")
             return WatchComplicationEntry(date: Date(), vehicleName: nil, rangeText: nil, batteryPercentage: nil)
         }
+    }
+
+    @MainActor
+    private static func selectedVehicle(in context: ModelContext) throws -> BBVehicle? {
+        let vehicles = try context.fetch(FetchDescriptor<BBVehicle>(
+            predicate: #Predicate { !$0.isHidden },
+            sortBy: [SortDescriptor(\.sortOrder)]
+        )).filter { $0.account != nil }
+
+        let selectedVIN = AppSettings.liveWatchComplicationVIN()
+        return vehicles.first(where: { $0.vin == selectedVIN }) ?? vehicles.first
     }
 
     /// What the complication shows for the store's current contents.
@@ -85,17 +110,7 @@ struct WatchComplicationProvider: TimelineProvider {
     /// after a change to decide whether a reload is worth spending.
     @MainActor
     static func entry(in context: ModelContext) throws -> WatchComplicationEntry {
-        let vehicles = try context.fetch(FetchDescriptor<BBVehicle>(
-            predicate: #Predicate { !$0.isHidden },
-            sortBy: [SortDescriptor(\.sortOrder)]
-        )).filter { $0.account != nil }
-
-        // The watch app's Settings can pin the complication to a
-        // specific vehicle; otherwise the first visible one. Live
-        // read — this extension process outlives settings changes.
-        let selectedVIN = AppSettings.liveWatchComplicationVIN()
-        let vehicle = vehicles.first(where: { $0.vin == selectedVIN }) ?? vehicles.first
-        guard let vehicle else {
+        guard let vehicle = try selectedVehicle(in: context) else {
             return WatchComplicationEntry(date: Date(), vehicleName: nil, rangeText: nil, batteryPercentage: nil)
         }
 
@@ -134,6 +149,43 @@ struct WatchComplicationProvider: TimelineProvider {
     }
 }
 
+// MARK: - watchOS 26 WidgetKit Push Handler
+
+@available(watchOS 26.0, *)
+struct WatchWidgetPushHandler: WidgetPushHandler {
+    init() {}
+
+    func pushTokenDidChange(_ pushInfo: WidgetPushInfo, widgets: [WidgetInfo]) {
+        let tokenHex = pushInfo.token.map { String(format: "%02x", $0) }.joined()
+        guard !tokenHex.isEmpty else { return }
+        SelfHostedConfig.widgetPushToken = tokenHex
+
+        let pairedServers = SelfHostedConfig.pairedServerURLs.filter {
+            SelfHostedConfig.isPaired(serverURL: $0)
+        }
+        guard !pairedServers.isEmpty else { return }
+
+        let hasActiveWidgets = !widgets.isEmpty
+        Task {
+            for serverURL in pairedServers {
+                if hasActiveWidgets {
+                    try? await SelfHostedClient.registerWidgetToken(
+                        serverURL: serverURL,
+                        pushToken: tokenHex,
+                        platform: "watchos",
+                        vins: nil
+                    )
+                } else {
+                    try? await SelfHostedClient.unregisterWidgetToken(
+                        serverURL: serverURL,
+                        pushToken: tokenHex
+                    )
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Vehicle Status Complication
 
 struct VehicleStatusComplication: Widget {
@@ -152,6 +204,7 @@ struct VehicleStatusComplication: Widget {
             .accessoryRectangular,
             .accessoryInline
         ])
+        .pushHandler(WatchWidgetPushHandler.self)
     }
 }
 
@@ -294,5 +347,6 @@ struct VehicleRangeComplication: Widget {
         .configurationDisplayName("Vehicle Range")
         .description("Battery or fuel ring with the remaining range")
         .supportedFamilies([.accessoryCircular])
+        .pushHandler(WatchWidgetPushHandler.self)
     }
 }

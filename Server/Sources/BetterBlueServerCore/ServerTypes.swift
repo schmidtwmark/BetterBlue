@@ -420,6 +420,50 @@ public struct LiveActivityTokenUnregisterRequest: Codable, Sendable {
     }
 }
 
+public struct WidgetTokenRegisterRequest: Codable, Sendable {
+    public let pushToken: String
+    /// `"ios"` or `"watchos"`.
+    public let platform: String?
+    /// Optional VIN filter (empty or nil means reload for any vehicle on this server).
+    public let vins: [String]?
+
+    public init(pushToken: String, platform: String? = "ios", vins: [String]? = nil) {
+        self.pushToken = pushToken
+        self.platform = platform
+        self.vins = vins
+    }
+}
+
+public struct WidgetTokenUnregisterRequest: Codable, Sendable {
+    public let pushToken: String
+
+    public init(pushToken: String) {
+        self.pushToken = pushToken
+    }
+}
+
+public struct WidgetRegistration: Codable, Sendable, Equatable {
+    public let pushToken: String
+    public let deviceId: UUID
+    public let platform: String
+    public let vins: [String]
+    public let updatedAt: Date
+
+    public init(
+        pushToken: String,
+        deviceId: UUID,
+        platform: String,
+        vins: [String],
+        updatedAt: Date
+    ) {
+        self.pushToken = pushToken
+        self.deviceId = deviceId
+        self.platform = platform
+        self.vins = vins
+        self.updatedAt = updatedAt
+    }
+}
+
 public struct DelayedCommandRequest: Codable, Sendable {
     public let command: VehicleCommandDTO
     public let delaySeconds: Int

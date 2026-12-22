@@ -126,6 +126,20 @@ public struct LiveActivityPushRequest: Codable, Sendable {
     }
 }
 
+/// Stateless WidgetKit push relay request (`POST /widgets/push`).
+/// Sends an empty `apns-push-type: widgets` (`{"aps":{"content-changed":true}}`)
+/// notification so iOS 26 / watchOS 26 widgets reload from the user's server.
+public struct WidgetPushRequest: Codable, Sendable, Equatable {
+    public let pushToken: String?
+    /// `"ios"` (default) or `"watchos"` (routes to `<bundleID>.watchkitapp.push-type.widgets`).
+    public let platform: String?
+
+    public init(pushToken: String?, platform: String? = nil) {
+        self.pushToken = pushToken
+        self.platform = platform
+    }
+}
+
 // MARK: - Standard Responses
 
 public struct SuccessResponse: Codable, Sendable, Equatable {

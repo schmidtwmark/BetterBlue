@@ -42,6 +42,19 @@ enum SharedKeychain {
         deleteData(forKey: key.rawValue)
     }
 
+    nonisolated static func saveString(_ value: String, forAccount account: String) throws {
+        try saveData(Data(value.utf8), forKey: account)
+    }
+
+    nonisolated static func loadString(forAccount account: String) -> String? {
+        guard let data = loadData(forKey: account) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    nonisolated static func delete(forAccount account: String) {
+        deleteData(forKey: account)
+    }
+
     nonisolated static func saveData(_ data: Data, forKey account: String) throws {
         let status = saveData(data, forKey: account, useAccessGroup: true)
         if status == errSecMissingEntitlement {
@@ -59,11 +72,28 @@ enum SharedKeychain {
     }
 
     nonisolated static func loadData(forKey account: String) -> Data? {
+        loadDataWithStatus(forKey: account).0
+    }
+
+    nonisolated static func loadDataWithStatus(forKey account: String) -> (Data?, OSStatus) {
         let (data, status) = loadData(forKey: account, useAccessGroup: true)
-        if status == errSecMissingEntitlement {
-            return loadData(forKey: account, useAccessGroup: false).0
+        if status == errSecSuccess, let data {
+            return (data, status)
         }
-        return data
+        if status == errSecMissingEntitlement || status == errSecItemNotFound {
+            let (fallbackData, fallbackStatus) = loadData(forKey: account, useAccessGroup: false)
+            if fallbackStatus == errSecSuccess, let fallbackData {
+                // If an earlier build saved this secret into the app's private default
+                // Keychain group, mirror it into the shared access group so WidgetExtension
+                // and Live Activities can read it on the Lock Screen.
+                if status == errSecItemNotFound {
+                    _ = saveData(fallbackData, forKey: account, useAccessGroup: true)
+                }
+                return (fallbackData, fallbackStatus)
+            }
+            return (nil, status == errSecMissingEntitlement ? fallbackStatus : status)
+        }
+        return (nil, status)
     }
 
     nonisolated static func deleteData(forKey account: String) {
@@ -141,24 +171,207 @@ public enum LiveActivityCrypto {
         return SymmetricKey(data: data)
     }
 
+    /// Deterministic, Keychain-safe account suffix derived from a normalized server URL.
+    public nonisolated static func serverKeySuffix(for serverURL: String) -> String {
+        var normalized = serverURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Persists the base64-encoded 256-bit Live Activity encryption key for a specific
+    /// self-hosted server into the shared Keychain Access Group and mirrors it into
+    /// a hardware-encrypted, backup-excluded App Group file for `WidgetExtension`.
+    public nonisolated static func saveKeyBase64(_ base64: String, forServerURL serverURL: String) throws {
+        _ = try parseKey(base64: base64)
+        let suffix = serverKeySuffix(for: serverURL)
+        let account = "\(SharedKeychain.Key.liveActivityEncryptionKey.rawValue).\(suffix)"
+        try SharedKeychain.saveString(base64, forAccount: account)
+        saveKeyToAppGroupMirror(base64: base64, slot: suffix)
+    }
+
+    /// Loads the Live Activity encryption key for a specific self-hosted server.
+    public nonisolated static func loadKey(forServerURL serverURL: String) -> SymmetricKey? {
+        let suffix = serverKeySuffix(for: serverURL)
+        let account = "\(SharedKeychain.Key.liveActivityEncryptionKey.rawValue).\(suffix)"
+        if let base64 = SharedKeychain.loadString(forAccount: account),
+           let key = try? parseKey(base64: base64) {
+            return key
+        }
+        if let mirrorBase64 = loadAppGroupMirror()[suffix],
+           let key = try? parseKey(base64: mirrorBase64) {
+            return key
+        }
+        return nil
+    }
+
+    /// Removes the stored Live Activity encryption key for a specific self-hosted server.
+    public nonisolated static func clearKey(forServerURL serverURL: String) {
+        let suffix = serverKeySuffix(for: serverURL)
+        let account = "\(SharedKeychain.Key.liveActivityEncryptionKey.rawValue).\(suffix)"
+        SharedKeychain.delete(forAccount: account)
+        removeKeyFromAppGroupMirror(slot: suffix)
+    }
+
+    /// Short non-secret SHA-256 fingerprint (8 hex chars) for correlating keys in logs.
+    public nonisolated static func keyFingerprint(_ key: SymmetricKey) -> String {
+        let raw = key.withUnsafeBytes { Data($0) }
+        let digest = SHA256.hash(data: raw)
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Ensures any existing Keychain Live Activity key for `serverURL` (or legacy slot)
+    /// is mirrored into the App Group's hardware-encrypted key file so `WidgetExtension`
+    /// can always decrypt Lock Screen pushes even if `SecItemCopyMatching` is restricted.
+    public nonisolated static func mirrorKeychainKeyToAppGroup(forServerURL serverURL: String) {
+        let suffix = serverKeySuffix(for: serverURL)
+        let account = "\(SharedKeychain.Key.liveActivityEncryptionKey.rawValue).\(suffix)"
+        if let base64 = SharedKeychain.loadString(forAccount: account),
+           (try? parseKey(base64: base64)) != nil {
+            saveKeyToAppGroupMirror(base64: base64, slot: suffix)
+        }
+    }
+
+    public nonisolated static func mirrorLegacyKeychainKeyToAppGroup() {
+        if let base64 = SharedKeychain.loadString(forKey: .liveActivityEncryptionKey),
+           (try? parseKey(base64: base64)) != nil {
+            saveKeyToAppGroupMirror(base64: base64, slot: "legacy")
+        }
+    }
+
+    // MARK: App Group Hardware-Encrypted Key Mirror (for WidgetExtension Lock Screen)
+
+    private nonisolated static var appGroupKeyMirrorURL: URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: AppIdentifiers.appGroup)?
+            .appendingPathComponent("live_activity_keys.json")
+    }
+
+    private nonisolated static func loadAppGroupMirror() -> [String: String] {
+        guard let url = appGroupKeyMirrorURL,
+              let data = try? Data(contentsOf: url),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    private nonisolated static func persistAppGroupMirror(_ dict: [String: String]) {
+        guard let url = appGroupKeyMirrorURL else { return }
+        if dict.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(dict) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        var mutableURL = url
+        try? mutableURL.setResourceValues(resourceValues)
+    }
+
+    private nonisolated static func saveKeyToAppGroupMirror(base64: String, slot: String) {
+        var dict = loadAppGroupMirror()
+        guard dict[slot] != base64 else { return }
+        dict[slot] = base64
+        persistAppGroupMirror(dict)
+    }
+
+    private nonisolated static func removeKeyFromAppGroupMirror(slot: String) {
+        var dict = loadAppGroupMirror()
+        guard dict.removeValue(forKey: slot) != nil else { return }
+        persistAppGroupMirror(dict)
+    }
+
+    /// Loads all stored Live Activity encryption keys across all paired servers
+    /// (plus the legacy single-server slot and App Group key mirror if present).
+    public nonisolated static func loadAllKeys(serverURLs: [String]) -> [SymmetricKey] {
+        loadAllKeysWithDiagnostics(serverURLs: serverURLs).keys
+    }
+
+    /// Loads all stored Live Activity encryption keys along with a compact non-secret
+    /// diagnostic summary (Keychain `OSStatus` + App Group mirror + 8-char fingerprint).
+    public nonisolated static func loadAllKeysWithDiagnostics(
+        serverURLs: [String]
+    ) -> (keys: [SymmetricKey], summary: String) {
+        var keys: [SymmetricKey] = []
+        var seenFingerprints = Set<String>()
+        var parts: [String] = []
+
+        func appendIfNew(_ key: SymmetricKey) -> String {
+            let fp = keyFingerprint(key)
+            if seenFingerprints.insert(fp).inserted {
+                keys.append(key)
+            }
+            return fp
+        }
+
+        for url in serverURLs {
+            let suffix = serverKeySuffix(for: url)
+            let account = "\(SharedKeychain.Key.liveActivityEncryptionKey.rawValue).\(suffix)"
+            let (data, status) = SharedKeychain.loadDataWithStatus(forKey: account)
+            if let data,
+               let base64 = String(data: data, encoding: .utf8),
+               let key = try? parseKey(base64: base64) {
+                let fp = appendIfNew(key)
+                parts.append("\(suffix):kc(\(fp))")
+            } else {
+                parts.append("\(suffix):kc(\(status))")
+            }
+        }
+        let (legacyData, legacyStatus) = SharedKeychain.loadDataWithStatus(
+            forKey: SharedKeychain.Key.liveActivityEncryptionKey.rawValue
+        )
+        if let legacyData,
+           let base64 = String(data: legacyData, encoding: .utf8),
+           let legacy = try? parseKey(base64: base64) {
+            let fp = appendIfNew(legacy)
+            parts.append("legacy:kc(\(fp))")
+        } else if legacyStatus != errSecItemNotFound {
+            parts.append("legacy:kc(\(legacyStatus))")
+        }
+
+        // Also include hardware-encrypted App Group mirror keys so WidgetExtension
+        // can decrypt Lock Screen updates even if Keychain access is restricted.
+        let mirror = loadAppGroupMirror()
+        for (slot, base64) in mirror.sorted(by: { $0.key < $1.key }) {
+            if let key = try? parseKey(base64: base64) {
+                let fp = appendIfNew(key)
+                parts.append("\(slot):ag(\(fp))")
+            }
+        }
+
+        let summary = "grp=\(AppIdentifiers.keychainAccessGroup) [\(parts.joined(separator: ","))]"
+        return (keys, summary)
+    }
+
     /// Persists the base64-encoded 256-bit Live Activity encryption key into the
     /// shared Keychain Access Group so `WidgetExtension` can decrypt Lock Screen updates.
     public nonisolated static func saveKeyBase64(_ base64: String) throws {
         _ = try parseKey(base64: base64)
         try SharedKeychain.saveString(base64, forKey: .liveActivityEncryptionKey)
+        saveKeyToAppGroupMirror(base64: base64, slot: "legacy")
     }
 
     /// Loads the shared Live Activity encryption key from the shared Keychain.
     public nonisolated static func loadKey() -> SymmetricKey? {
-        guard let base64 = SharedKeychain.loadString(forKey: .liveActivityEncryptionKey) else {
-            return nil
+        if let base64 = SharedKeychain.loadString(forKey: .liveActivityEncryptionKey),
+           let key = try? parseKey(base64: base64) {
+            return key
         }
-        return try? parseKey(base64: base64)
+        if let mirrorBase64 = loadAppGroupMirror()["legacy"],
+           let key = try? parseKey(base64: mirrorBase64) {
+            return key
+        }
+        return nil
     }
 
     /// Removes the stored Live Activity encryption key from the shared Keychain.
     public nonisolated static func clearKey() {
         SharedKeychain.delete(forKey: .liveActivityEncryptionKey)
+        removeKeyFromAppGroupMirror(slot: "legacy")
     }
 
     /// Encrypts `plaintext` with AES-256-GCM and returns a base64 combined box

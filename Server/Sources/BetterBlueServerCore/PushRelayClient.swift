@@ -18,6 +18,13 @@ public enum PushRelayResult: Sendable, Equatable {
 /// `docker compose --profile own-apns`).
 public protocol LiveActivityPushClient: Sendable {
     func pushLiveActivity(_ request: LiveActivityPushRequest) async -> PushRelayResult
+    func pushWidgetUpdate(_ request: WidgetPushRequest) async -> PushRelayResult
+}
+
+public extension LiveActivityPushClient {
+    func pushWidgetUpdate(_ request: WidgetPushRequest) async -> PushRelayResult {
+        .sent
+    }
 }
 
 public final class HTTPPushRelayClient: LiveActivityPushClient, @unchecked Sendable {
@@ -36,7 +43,15 @@ public final class HTTPPushRelayClient: LiveActivityPushClient, @unchecked Senda
     }
 
     public func pushLiveActivity(_ payload: LiveActivityPushRequest) async -> PushRelayResult {
-        guard let url = URL(string: "\(baseURL)/liveactivity/push") else {
+        await postRelay(path: "/liveactivity/push", payload: payload, label: "Live Activity")
+    }
+
+    public func pushWidgetUpdate(_ payload: WidgetPushRequest) async -> PushRelayResult {
+        await postRelay(path: "/widgets/push", payload: payload, label: "Widget")
+    }
+
+    private func postRelay<T: Encodable>(path: String, payload: T, label: String) async -> PushRelayResult {
+        guard let url = URL(string: "\(baseURL)\(path)") else {
             return .failed(0, "Invalid PUSH_RELAY_URL: \(baseURL)")
         }
 
@@ -61,15 +76,15 @@ public final class HTTPPushRelayClient: LiveActivityPushClient, @unchecked Senda
             let decodedError = try? JSONDecoder().decode(ErrorResponse.self, from: data)
             let reason = decodedError?.apnsReason ?? decodedError?.error ?? "HTTP \(http.statusCode)"
 
-            if http.statusCode == 410 || reason == "BadDeviceToken" || reason == "Unregistered" {
-                logger.warning("Push relay reported invalid Live Activity token: \(reason)")
+            if http.statusCode == 404 || http.statusCode == 410 || reason == "BadDeviceToken" || reason == "Unregistered" {
+                logger.warning("Push relay reported invalid \(label) token: \(reason)")
                 return .invalidToken(reason)
             }
 
-            logger.warning("Push relay returned HTTP \(http.statusCode): \(reason)")
+            logger.warning("Push relay returned HTTP \(http.statusCode) for \(label): \(reason)")
             return .failed(http.statusCode, reason)
         } catch {
-            logger.error("Push relay request failed: \(error)")
+            logger.error("Push relay \(label) request failed: \(error)")
             return .failed(0, error.localizedDescription)
         }
     }
