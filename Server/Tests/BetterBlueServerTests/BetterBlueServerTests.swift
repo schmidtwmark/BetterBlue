@@ -819,7 +819,7 @@ struct BetterBlueServerTests {
         #expect(decoded.commandProgress?.phase == "succeeded")
         #expect(decoded.status.lockStatus == .locked)
 
-        // 2. Unlock command not confirmed (car stays locked): should push E2EE .update (failed) then .end
+        // 2. Unlock command not confirmed (car stays locked): should push soft "unconfirmed" (not red "failed") then .end
         let failToken = String(repeating: "d", count: 160)
         await harness.liveActivity.runCommandConfirmation(
             deviceId: pairResp.deviceId,
@@ -845,9 +845,9 @@ struct BetterBlueServerTests {
            case .string(let failEnc) = failState["encryptedPayload"] {
             let failDecoded = try LiveActivityCipher.decryptJSON(EncryptedContentStatePayload.self, from: failEnc, key: key)
             #expect(failDecoded.commandProgress?.kind == "unlock")
-            #expect(failDecoded.commandProgress?.phase == "failed")
+            #expect(failDecoded.commandProgress?.phase == "unconfirmed")
         } else {
-            Issue.record("Expected encryptedPayload on failed confirmation push")
+            Issue.record("Expected encryptedPayload on unconfirmed timeout push")
         }
 
         // 3. Start Climate confirmed: transitions in a SINGLE E2EE update directly into

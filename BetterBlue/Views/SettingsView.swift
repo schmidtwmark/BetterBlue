@@ -246,6 +246,10 @@ struct SettingsView: View {
                         }
 
                         #if DEBUG
+                            NavigationLink("Live Activity Simulator") {
+                                LiveActivitySimulatorView()
+                            }
+
                             NavigationLink("Widget Status") {
                                 WidgetStatusDebugView()
                             }

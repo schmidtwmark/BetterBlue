@@ -20,38 +20,56 @@ struct VehicleActivityWidget: Widget {
                 default: "blue"
             )
             let climateStartDate = state.startedAt ?? state.status.lastUpdated
+            let climateDuration = TimeInterval(max(1, state.climateDurationMinutes ?? 10) * 60)
+            let climateTimerRange = climateStartDate...climateStartDate.addingTimeInterval(climateDuration)
             return DynamicIsland {
                 // Expanded UI
                 DynamicIslandExpandedRegion(.leading) {
                     if isClimateCard {
                         let isFailed = commandProgress?.phase == .failed
-                        let isInProgress = commandProgress?.phase == .inProgress
                         let tint: Color = if isFailed {
                             .red
                         } else if commandProgress?.phase == .succeeded {
                             .green
+                        } else if commandProgress?.phase == .unconfirmed {
+                            .secondary
                         } else {
                             climateColor
                         }
-                        Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"))
-                            .font(.headline)
-                            .fontWeight(.semibold)
-                            .foregroundColor(tint)
-                            .contentTransition(.symbolEffect(.replace))
-                            .symbolEffect(.pulse, isActive: isInProgress)
-                            .padding(.leading, 8)
+                        let wheelMode: LiveActivityWheelMode = if let progress = commandProgress {
+                            switch progress.phase {
+                            case .inProgress: .filling(startedAt: progress.startedAt, estimatedDuration: 28)
+                            case .succeeded, .unconfirmed, .failed: .solid
+                            }
+                        } else {
+                            .countdown(climateTimerRange)
+                        }
+                        LiveActivityProgressWheel(
+                            mode: wheelMode,
+                            symbolName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"),
+                            tint: tint,
+                            size: 32,
+                            iconFont: .caption.weight(.semibold)
+                        )
+                        .padding(.leading, 8)
                     } else if let progress = commandProgress {
-                        Image(systemName: commandStatusSymbol(for: progress))
-                            .font(.headline)
-                            .fontWeight(.semibold)
-                            .foregroundColor(commandAccentColor(
-                                for: progress,
-                                state: state,
-                                attributes: context.attributes
-                            ))
-                            .contentTransition(.symbolEffect(.replace))
-                            .symbolEffect(.pulse, isActive: progress.phase == .inProgress)
-                            .padding(.leading, 8)
+                        let accent = commandAccentColor(
+                            for: progress,
+                            state: state,
+                            attributes: context.attributes
+                        )
+                        let wheelMode: LiveActivityWheelMode = switch progress.phase {
+                        case .inProgress: .filling(startedAt: progress.startedAt, estimatedDuration: 25)
+                        case .succeeded, .unconfirmed, .failed: .solid
+                        }
+                        LiveActivityProgressWheel(
+                            mode: wheelMode,
+                            symbolName: commandStatusSymbol(for: progress),
+                            tint: accent,
+                            size: 32,
+                            iconFont: .caption.weight(.semibold)
+                        )
+                        .padding(.leading, 8)
                     } else if state.activityType == .debug {
                         Image(systemName: "ant")
                             .font(.headline)
@@ -68,26 +86,25 @@ struct VehicleActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.trailing) {
                     if isClimateCard {
                         ZStack(alignment: .trailing) {
-                            if let progress = commandProgress {
-                                switch progress.phase {
-                                case .inProgress:
-                                    ProgressView()
-                                        .tint(climateColor)
-                                case .succeeded:
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.headline)
-                                        .foregroundColor(.green)
-                                case .failed:
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.headline)
-                                        .foregroundColor(.red)
-                                }
+                            if let progress = commandProgress, progress.phase == .failed {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.headline)
+                                    .foregroundColor(.red)
+                            } else if let progress = commandProgress, progress.phase == .succeeded {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.headline)
+                                    .foregroundColor(.green)
+                            } else if let progress = commandProgress, progress.phase == .unconfirmed {
+                                Image(systemName: "paperplane.circle.fill")
+                                    .font(.headline)
+                                    .foregroundColor(.secondary)
                             } else if state.status.climateStatus.temperature.isPlausibleForDisplay {
                                 let temp = state.status.climateStatus.temperature
                                 Text(temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()))
                                     .font(.headline)
                                     .fontWeight(.semibold)
                                     .monospacedDigit()
+                                    .opacity(commandProgress?.phase == .inProgress ? 0.5 : 1.0)
                                     .contentTransition(.numericText())
                             }
                         }
@@ -95,8 +112,9 @@ struct VehicleActivityWidget: Widget {
                     } else if let progress = commandProgress {
                         switch progress.phase {
                         case .inProgress:
-                            ProgressView()
-                                .tint(commandAccentColor(
+                            Image(systemName: "ellipsis")
+                                .font(.headline)
+                                .foregroundColor(commandAccentColor(
                                     for: progress,
                                     state: state,
                                     attributes: context.attributes
@@ -106,6 +124,11 @@ struct VehicleActivityWidget: Widget {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.headline)
                                 .foregroundColor(.green)
+                                .padding(.trailing, 8)
+                        case .unconfirmed:
+                            Image(systemName: "paperplane.circle.fill")
+                                .font(.headline)
+                                .foregroundColor(.secondary)
                                 .padding(.trailing, 8)
                         case .failed:
                             Image(systemName: "xmark.circle.fill")
@@ -133,31 +156,47 @@ struct VehicleActivityWidget: Widget {
             } compactLeading: {
                 if isClimateCard {
                     let isFailed = commandProgress?.phase == .failed
-                    let isInProgress = commandProgress?.phase == .inProgress
                     let tint: Color = if isFailed {
                         .red
                     } else if commandProgress?.phase == .succeeded {
                         .green
+                    } else if commandProgress?.phase == .unconfirmed {
+                        .secondary
                     } else {
                         climateColor
                     }
-                    Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"))
-                        .font(.caption2)
-                        .fontWeight(.semibold)
-                        .foregroundColor(tint)
-                        .contentTransition(.symbolEffect(.replace))
-                        .symbolEffect(.pulse, isActive: isInProgress)
+                    let wheelMode: LiveActivityWheelMode = if let progress = commandProgress {
+                        switch progress.phase {
+                        case .inProgress: .filling(startedAt: progress.startedAt, estimatedDuration: 28)
+                        case .succeeded, .unconfirmed, .failed: .solid
+                        }
+                    } else {
+                        .countdown(climateTimerRange)
+                    }
+                    LiveActivityProgressWheel(
+                        mode: wheelMode,
+                        symbolName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"),
+                        tint: tint,
+                        size: 20,
+                        iconFont: .system(size: 9, weight: .semibold)
+                    )
                 } else if let progress = commandProgress {
-                    Image(systemName: commandStatusSymbol(for: progress))
-                        .font(.caption2)
-                        .fontWeight(.semibold)
-                        .foregroundColor(commandAccentColor(
-                            for: progress,
-                            state: state,
-                            attributes: context.attributes
-                        ))
-                        .contentTransition(.symbolEffect(.replace))
-                        .symbolEffect(.pulse, isActive: progress.phase == .inProgress)
+                    let accent = commandAccentColor(
+                        for: progress,
+                        state: state,
+                        attributes: context.attributes
+                    )
+                    let wheelMode: LiveActivityWheelMode = switch progress.phase {
+                    case .inProgress: .filling(startedAt: progress.startedAt, estimatedDuration: 25)
+                    case .succeeded, .unconfirmed, .failed: .solid
+                    }
+                    LiveActivityProgressWheel(
+                        mode: wheelMode,
+                        symbolName: commandStatusSymbol(for: progress),
+                        tint: accent,
+                        size: 20,
+                        iconFont: .system(size: 9, weight: .semibold)
+                    )
                 } else if state.activityType == .debug {
                     Image(systemName: "ant")
                         .font(.caption2)
@@ -183,15 +222,19 @@ struct VehicleActivityWidget: Widget {
                     if let progress = commandProgress {
                         switch progress.phase {
                         case .inProgress:
-                            ProgressView()
-                                .progressViewStyle(.circular)
-                                .scaleEffect(0.65)
-                                .tint(climateColor)
+                            Image(systemName: "ellipsis")
+                                .font(.caption2)
+                                .fontWeight(.semibold)
+                                .foregroundColor(climateColor)
                         case .succeeded:
                             Image(systemName: "checkmark")
                                 .font(.caption2)
                                 .fontWeight(.bold)
                                 .foregroundColor(.green)
+                        case .unconfirmed:
+                            Image(systemName: "paperplane.fill")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
                         case .failed:
                             Image(systemName: "xmark")
                                 .font(.caption2)
@@ -205,8 +248,8 @@ struct VehicleActivityWidget: Widget {
                                 to: AppSettings.liveTemperatureUnit()
                             )
                             : nil
-                        CompactIslandTimerText(
-                            startDate: climateStartDate,
+                        CompactIslandCountdownText(
+                            timerRange: climateTimerRange,
                             limitedWidthText: fallbackTemp
                         )
                         .staleDimmed(context.isStale)
@@ -214,10 +257,10 @@ struct VehicleActivityWidget: Widget {
                 } else if let progress = commandProgress {
                     switch progress.phase {
                     case .inProgress:
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                            .scaleEffect(0.65)
-                            .tint(commandAccentColor(
+                        Image(systemName: "ellipsis")
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                            .foregroundColor(commandAccentColor(
                                 for: progress,
                                 state: state,
                                 attributes: context.attributes
@@ -227,6 +270,10 @@ struct VehicleActivityWidget: Widget {
                             .font(.caption2)
                             .fontWeight(.bold)
                             .foregroundColor(.green)
+                    case .unconfirmed:
+                        Image(systemName: "paperplane.fill")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     case .failed:
                         Image(systemName: "xmark")
                             .font(.caption2)
@@ -244,39 +291,47 @@ struct VehicleActivityWidget: Widget {
             } minimal: {
                 if isClimateCard {
                     let isFailed = commandProgress?.phase == .failed
-                    let isInProgress = commandProgress?.phase == .inProgress
                     let tint: Color = if isFailed {
                         .red
                     } else if commandProgress?.phase == .succeeded {
                         .green
+                    } else if commandProgress?.phase == .unconfirmed {
+                        .secondary
                     } else {
                         climateColor
                     }
-                    Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"))
-                        .font(.caption2)
-                        .foregroundColor(tint)
-                        .contentTransition(.symbolEffect(.replace))
-                        .symbolEffect(.pulse, isActive: isInProgress)
-                } else if let progress = commandProgress {
-                    switch progress.phase {
-                    case .inProgress:
-                        Image(systemName: progress.kind.symbolName)
-                            .font(.caption2)
-                            .foregroundColor(commandAccentColor(
-                                for: progress,
-                                state: state,
-                                attributes: context.attributes
-                            ))
-                            .symbolEffect(.pulse)
-                    case .succeeded:
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundColor(.green)
-                    case .failed:
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundColor(.red)
+                    let wheelMode: LiveActivityWheelMode = if let progress = commandProgress {
+                        switch progress.phase {
+                        case .inProgress: .filling(startedAt: progress.startedAt, estimatedDuration: 28)
+                        case .succeeded, .unconfirmed, .failed: .solid
+                        }
+                    } else {
+                        .countdown(climateTimerRange)
                     }
+                    LiveActivityProgressWheel(
+                        mode: wheelMode,
+                        symbolName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"),
+                        tint: tint,
+                        size: 20,
+                        iconFont: .system(size: 9, weight: .semibold)
+                    )
+                } else if let progress = commandProgress {
+                    let accent = commandAccentColor(
+                        for: progress,
+                        state: state,
+                        attributes: context.attributes
+                    )
+                    let wheelMode: LiveActivityWheelMode = switch progress.phase {
+                    case .inProgress: .filling(startedAt: progress.startedAt, estimatedDuration: 25)
+                    case .succeeded, .unconfirmed, .failed: .solid
+                    }
+                    LiveActivityProgressWheel(
+                        mode: wheelMode,
+                        symbolName: commandStatusSymbol(for: progress),
+                        tint: accent,
+                        size: 20,
+                        iconFont: .system(size: 9, weight: .semibold)
+                    )
                 } else if state.activityType == .debug {
                     Image(systemName: "ant")
                         .font(.caption2)
@@ -321,6 +376,8 @@ struct VehicleActivityWidget: Widget {
         switch progress.phase {
         case .succeeded:
             return .green
+        case .unconfirmed:
+            return .secondary
         case .failed:
             return .red
         case .inProgress:
@@ -688,11 +745,11 @@ private struct LimitedWidthReader<Content: View>: View {
     }
 }
 
-/// Live elapsed timer (`0:42`, `3:15`) for compact trailing Dynamic Island slots.
+/// Live countdown timer (`9:42`, `0:15`) for compact trailing Dynamic Island slots.
 /// Constrains width explicitly so SwiftUI's `.timer` style never stretches the pill
 /// or jumps width when digits roll over, and falls back cleanly on limited-width islands.
-private struct CompactIslandTimerText: View {
-    let startDate: Date
+private struct CompactIslandCountdownText: View {
+    let timerRange: ClosedRange<Date>
     var limitedWidthText: String?
 
     private static let cameraClearance: CGFloat = 7
@@ -714,7 +771,7 @@ private struct CompactIslandTimerText: View {
                 .compactIslandText()
                 .padding(.leading, Self.cameraClearance)
         } else {
-            Text(startDate, style: .timer)
+            Text(timerInterval: timerRange, countsDown: true)
                 .font(.caption2)
                 .fontWeight(.medium)
                 .compactIslandText()
@@ -754,8 +811,10 @@ struct DynamicIslandExpandedContentView: View {
         return state.activityType == .climate
     }
 
-    private var climateStartDate: Date {
-        state.startedAt ?? state.status.lastUpdated
+    private var climateTimerRange: ClosedRange<Date> {
+        let start = state.startedAt ?? state.status.lastUpdated
+        let duration = TimeInterval(max(1, state.climateDurationMinutes ?? 10) * 60)
+        return start...start.addingTimeInterval(duration)
     }
 
     private var climateTitle: String {
@@ -791,11 +850,11 @@ struct DynamicIslandExpandedContentView: View {
                                 .lineLimit(1)
                         } else {
                             HStack(spacing: 4) {
-                                Image(systemName: "timer")
-                                    .font(.caption2)
-                                Text(climateStartDate, style: .timer)
+                                Text(timerInterval: climateTimerRange, countsDown: true)
                                     .monospacedDigit()
                                     .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text("remaining")
                             }
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -882,45 +941,53 @@ struct DynamicIslandExpandedContentView: View {
                 }
             }
 
-            // Unified footer row — keeps identical structure across transitions so
-            // nothing jumps when moving from Starting -> Running.
+            // Unified footer row — keeps identical height and edge alignment across
+            // Starting -> Running transitions while centering Stop in the middle.
             let showStopButton = state.commandProgress == nil && (state.activityType == .climate || state.activityType == .debug)
-            HStack {
-                if state.isRefreshing && state.commandProgress == nil {
-                    ProgressView()
-                        .scaleEffect(0.6)
-                    Text("Refreshing...")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                } else {
-                    Text(vehicleDisplayName)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    if let progress = state.commandProgress {
-                        Text(progress.completedAt ?? progress.startedAt, style: .time)
+            ZStack {
+                HStack(alignment: .center) {
+                    if state.isRefreshing && state.commandProgress == nil {
+                        ProgressView()
+                            .scaleEffect(0.6)
+                        Text("Refreshing...")
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                        Spacer()
                     } else {
-                        UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
+                        Text(vehicleDisplayName)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        if let progress = state.commandProgress {
+                            Text(progress.completedAt ?? progress.startedAt, style: .time)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        } else {
+                            UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
+                        }
                     }
                 }
 
-                if isClimateLifecycle || state.activityType == .debug {
+                if showStopButton {
                     let vin = context.attributes.vin.isEmpty ? state.status.vin : context.attributes.vin
                     let stopType: LiveActivityType = isClimateLifecycle ? .climate : state.activityType
                     Button(intent: StopLiveActivityIntent(vin: vin, activityType: stopType)) {
-                        Image(systemName: stopType == .climate ? "power" : "stop.fill")
-                            .font(.caption2)
-                            .foregroundColor(.red)
+                        HStack(spacing: 4) {
+                            Image(systemName: stopType == .climate ? "power" : "stop.fill")
+                            Text("Stop")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.red)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
-                    .disabled(!showStopButton || state.isRefreshing)
-                    .opacity(showStopButton ? 1 : 0)
-                    .padding(.leading, 8)
+                    .disabled(state.isRefreshing)
                 }
             }
+            .frame(minHeight: 20)
         }
     }
 
@@ -939,6 +1006,8 @@ struct DynamicIslandExpandedContentView: View {
                 return "Waiting for vehicle status…"
             }
             return "Confirmed by \(vehicleDisplayName)"
+        case .unconfirmed:
+            return "Sent to \(vehicleDisplayName) · Check status"
         case .failed:
             return "Could not reach \(vehicleDisplayName)"
         }
@@ -1156,8 +1225,10 @@ struct VehicleActivityContentView: View {
         CustomColor.color(forName: context.attributes.startClimateColorName, default: "blue")
     }
 
-    private var climateStartDate: Date {
-        state.startedAt ?? state.status.lastUpdated
+    private var climateTimerRange: ClosedRange<Date> {
+        let start = state.startedAt ?? state.status.lastUpdated
+        let duration = TimeInterval(max(1, state.climateDurationMinutes ?? 10) * 60)
+        return start...start.addingTimeInterval(duration)
     }
 
     private var climateTitle: String {
@@ -1178,6 +1249,8 @@ struct VehicleActivityContentView: View {
         switch progress.phase {
         case .succeeded:
             return .green
+        case .unconfirmed:
+            return .secondary
         case .failed:
             return .red
         case .inProgress:
@@ -1204,6 +1277,8 @@ struct VehicleActivityContentView: View {
                 return "Waiting for vehicle status…"
             }
             return "Confirmed by \(vehicleDisplayName)"
+        case .unconfirmed:
+            return "Sent to \(vehicleDisplayName) · Check status"
         case .failed:
             return "Could not reach \(vehicleDisplayName)"
         }
@@ -1212,143 +1287,18 @@ struct VehicleActivityContentView: View {
     var body: some View {
         VStack(spacing: 12) {
             if isClimateLifecycle, isLockScreen {
-                // Single unified Climate card across Starting -> Running -> Stopping
-                // so SwiftUI transitions elements in place instead of redrawing the whole card.
-                let progress = state.commandProgress
-                let isFailed = progress?.phase == .failed
-                let isInProgress = progress?.phase == .inProgress
-                let accent: Color = if isFailed {
-                    .red
-                } else if progress?.phase == .succeeded {
-                    .green
-                } else {
-                    climateColor
-                }
-
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(accent.opacity(0.18))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (state.climatePresetIcon ?? "fan.fill"))
-                            .font(.headline)
-                            .foregroundColor(accent)
-                            .contentTransition(.symbolEffect(.replace))
-                            .symbolEffect(.pulse, isActive: isInProgress)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(climateTitle)
-                            .font(.headline)
-                            .fontWeight(.semibold)
-                            .contentTransition(.interpolate)
-
-                        if let progress {
-                            Text(commandSubtitle(for: progress))
-                                .font(.caption)
-                                .foregroundColor(isFailed ? .red : .secondary)
-                                .lineLimit(2)
-                        } else {
-                            HStack(spacing: 4) {
-                                Image(systemName: "timer")
-                                    .font(.caption2)
-                                Text(climateStartDate, style: .timer)
-                                    .monospacedDigit()
-                                    .multilineTextAlignment(.leading)
-                            }
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        }
-
-                        if let evStatus, evStatus.charging || evStatus.isWaitingForScheduledCharge {
-                            ClimateChargingSubstatusView(
-                                evStatus: evStatus,
-                                chargingColor: charging.barColor
-                            )
-                        }
-                    }
-
-                    Spacer(minLength: 8)
-
-                    ZStack(alignment: .trailing) {
-                        if let progress {
-                            switch progress.phase {
-                            case .inProgress:
-                                ProgressView()
-                                    .tint(accent)
-                            case .succeeded:
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.title2)
-                                    .foregroundColor(.green)
-                            case .failed:
-                                Image(systemName: "exclamationmark.circle.fill")
-                                    .font(.title2)
-                                    .foregroundColor(.red)
-                            }
-                        } else if state.status.climateStatus.temperature.isPlausibleForDisplay {
-                            let temp = state.status.climateStatus.temperature
-                            Text(temp.units.format(temp.value, to: AppSettings.liveTemperatureUnit()))
-                                .font(.title3)
-                                .fontWeight(.semibold)
-                                .monospacedDigit()
-                                .contentTransition(.numericText())
-                        }
-                    }
-                    .frame(minWidth: 44, alignment: .trailing)
-                }
+                LiveActivityClimateCardBody(
+                    state: state,
+                    attributes: context.attributes,
+                    chargingColor: charging.barColor
+                )
             } else if let progress = state.commandProgress, isLockScreen {
-                let accent = commandAccentColor(for: progress)
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(accent.opacity(0.18))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: progress.phase == .failed ? "exclamationmark.triangle.fill" : progress.kind.symbolName)
-                            .font(.headline)
-                            .foregroundColor(accent)
-                            .contentTransition(.symbolEffect(.replace))
-                            .symbolEffect(.pulse, isActive: progress.phase == .inProgress)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(progress.title)
-                            .font(.headline)
-                            .fontWeight(.semibold)
-                            .contentTransition(.interpolate)
-                        Text(commandSubtitle(for: progress))
-                            .font(.caption)
-                            .foregroundColor(progress.phase == .failed ? .red : .secondary)
-                            .lineLimit(2)
-                        if state.activityType == .charging,
-                           progress.kind != .startCharge,
-                           let evStatus,
-                           evStatus.charging || evStatus.isWaitingForScheduledCharge {
-                            ClimateChargingSubstatusView(
-                                evStatus: evStatus,
-                                chargingColor: charging.barColor
-                            )
-                        }
-                    }
-
-                    Spacer()
-
-                    ZStack(alignment: .trailing) {
-                        switch progress.phase {
-                        case .inProgress:
-                            ProgressView()
-                                .tint(accent)
-                        case .succeeded:
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.title2)
-                                .foregroundColor(.green)
-                        case .failed:
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .font(.title2)
-                                .foregroundColor(.red)
-                        }
-                    }
-                    .frame(minWidth: 32, alignment: .trailing)
-                }
+                LiveActivityCommandCardBody(
+                    state: state,
+                    attributes: context.attributes,
+                    progress: progress,
+                    chargingColor: charging.barColor
+                )
             } else {
                 // Charging activity uses shared EVChargingProgressView (no icon for Live Activity)
                 if state.activityType == .charging, isLockScreen, charging.phase == .placeholder {
@@ -1405,32 +1355,35 @@ struct VehicleActivityContentView: View {
                 }
             }
 
-            // Unified footer row — keeps identical structure across transitions so
-            // nothing shifts when moving from Starting -> Running.
+            // Unified footer row — keeps identical height and edge alignment across
+            // Starting -> Running transitions while centering Stop in the middle.
             let showStopButton = state.commandProgress == nil && (state.activityType == .climate || state.activityType == .debug)
-            HStack {
-                if state.isRefreshing && state.commandProgress == nil {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                    Text("Refreshing...")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                } else {
-                    Text(vehicleDisplayName)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    if let progress = state.commandProgress {
-                        Text(progress.completedAt ?? progress.startedAt, style: .time)
+            ZStack {
+                HStack(alignment: .center) {
+                    if state.isRefreshing && state.commandProgress == nil {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                        Text("Refreshing...")
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                        Spacer()
                     } else {
-                        UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
+                        Text(vehicleDisplayName)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        if let progress = state.commandProgress {
+                            Text(progress.completedAt ?? progress.startedAt, style: .time)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        } else {
+                            UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
+                        }
                     }
                 }
 
-                if isClimateLifecycle || state.activityType == .debug {
+                if showStopButton {
                     let vin = context.attributes.vin.isEmpty ? state.status.vin : context.attributes.vin
                     let stopType: LiveActivityType = isClimateLifecycle ? .climate : state.activityType
                     Button(intent: StopLiveActivityIntent(vin: vin, activityType: stopType)) {
@@ -1438,15 +1391,17 @@ struct VehicleActivityContentView: View {
                             Image(systemName: stopType == .climate ? "power" : "stop.fill")
                             Text("Stop")
                         }
-                        .font(.caption2)
+                        .font(.caption2.weight(.medium))
                         .foregroundColor(.red)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
-                    .disabled(!showStopButton || state.isRefreshing)
-                    .opacity(showStopButton ? 1 : 0)
-                    .padding(.leading, 8)
+                    .disabled(state.isRefreshing)
                 }
             }
+            .frame(minHeight: 20)
         }
         .padding(isLockScreen ? 16 : 0)
         .activityBackgroundTint(Color.black.opacity(0.8))

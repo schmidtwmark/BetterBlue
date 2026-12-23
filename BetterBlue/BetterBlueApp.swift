@@ -77,11 +77,41 @@ struct BetterBlueApp: App {
         WindowGroup {
             switch containerResult {
             case .ready(let container):
+                #if DEBUG && canImport(ActivityKit)
+                if ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] == "gallery" {
+                    NavigationStack {
+                        LiveActivityGalleryPreviewView()
+                    }
+                } else if ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] == "charging-gallery" {
+                    NavigationStack {
+                        LiveActivityChargingGalleryPreviewView()
+                    }
+                } else {
+                    MainView()
+                        .onOpenURL { url in
+                            handleDeepLink(url)
+                        }
+                        .task {
+                            let args = ProcessInfo.processInfo.arguments
+                            let envScenario = ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"]
+                            let argScenario = args.firstIndex(of: "--sim-live-activity").flatMap {
+                                $0 + 1 < args.count ? args[$0 + 1] : nil
+                            }
+                            if let scenario = envScenario ?? argScenario,
+                               let url = URL(string: "betterblue://sim-live-activity/\(scenario)") {
+                                try? await Task.sleep(for: .milliseconds(600))
+                                LiveActivitySimulatorView.handleDebugURL(url)
+                            }
+                        }
+                        .modelContainer(container)
+                }
+                #else
                 MainView()
                     .onOpenURL { url in
                         handleDeepLink(url)
                     }
                     .modelContainer(container)
+                #endif
             case .failed(let reason):
                 ContainerFailureView(reason: reason)
             }
@@ -90,6 +120,13 @@ struct BetterBlueApp: App {
 
     private func handleDeepLink(_ url: URL) {
         guard url.scheme == "betterblue" else { return }
+
+        #if DEBUG && canImport(ActivityKit)
+        if url.host == "sim-live-activity" {
+            LiveActivitySimulatorView.handleDebugURL(url)
+            return
+        }
+        #endif
 
         let pathComponents = url.pathComponents.dropFirst() // Drop the leading "/"
 
@@ -134,10 +171,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         application.registerForRemoteNotifications()
 
         // Request user-facing notification permissions asynchronously
-        Task {
-            let notificationCenter = UNUserNotificationCenter.current()
-            let granted = try? await notificationCenter.requestAuthorization(options: [.alert, .sound, .badge])
-            AppLogger.push.info("AppDelegate: Notification permissions granted: \(granted ?? false)")
+        #if DEBUG
+        let skipNotificationPrompt = ProcessInfo.processInfo.arguments.contains("--sim-live-activity")
+            || ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] != nil
+        #else
+        let skipNotificationPrompt = false
+        #endif
+        if !skipNotificationPrompt {
+            Task {
+                let notificationCenter = UNUserNotificationCenter.current()
+                let granted = try? await notificationCenter.requestAuthorization(options: [.alert, .sound, .badge])
+                AppLogger.push.info("AppDelegate: Notification permissions granted: \(granted ?? false)")
+            }
         }
 
         return true

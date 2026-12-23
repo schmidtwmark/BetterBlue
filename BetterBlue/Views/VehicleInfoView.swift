@@ -136,6 +136,9 @@ struct VehicleInfoView: View {
                 }
             ))
 
+            NavigationLink("Live Activity Simulator") {
+                LiveActivitySimulatorView()
+            }
             #endif
 
         }

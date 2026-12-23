@@ -44,6 +44,7 @@ public struct EncryptedContentStatePayload: Codable, Sendable {
     public let chargingColorName: String?
     public let startedAt: Date?
     public let commandProgress: EncryptedCommandProgressPayload?
+    public let climateDurationMinutes: Int?
 
     public init(
         status: VehicleStatus,
@@ -57,7 +58,8 @@ public struct EncryptedContentStatePayload: Codable, Sendable {
         vehicleName: String? = nil,
         chargingColorName: String? = nil,
         startedAt: Date? = nil,
-        commandProgress: EncryptedCommandProgressPayload? = nil
+        commandProgress: EncryptedCommandProgressPayload? = nil,
+        climateDurationMinutes: Int? = nil
     ) {
         self.status = status
         self.activityType = activityType
@@ -71,6 +73,7 @@ public struct EncryptedContentStatePayload: Codable, Sendable {
         self.chargingColorName = chargingColorName
         self.startedAt = startedAt
         self.commandProgress = commandProgress
+        self.climateDurationMinutes = climateDurationMinutes
     }
 }
 
@@ -258,9 +261,9 @@ public actor LiveActivityEngine {
         climatePresetName: String?,
         climatePresetIcon: String?,
         startedAt: Date = Date(),
-        initialDelaySeconds: TimeInterval = 6,
-        retryDelaySeconds: TimeInterval = 8,
-        maxAttempts: Int = 7,
+        initialDelaySeconds: TimeInterval = 4,
+        retryDelaySeconds: TimeInterval = 5,
+        maxAttempts: Int = 10,
         confirmationDisplaySeconds: TimeInterval = 4,
         sleep: @Sendable (TimeInterval) async -> Void = { seconds in
             if seconds > 0 {
@@ -276,31 +279,64 @@ public actor LiveActivityEngine {
 
         var confirmed = false
         var terminalErrorMessage: String?
+        let totalAttempts = max(1, maxAttempts)
 
-        for attempt in 1...max(1, maxAttempts) {
+        for attempt in 1...totalAttempts {
             if Task.isCancelled { return }
+
+            // 1. Always check the OEM's cached status first (~200ms, never triggers
+            // Hyundai USA's HTTP 502 HT_533 "previous request is pending" lock).
+            // This catches post-command telemetry pushes immediately — critical for
+            // remote unlock, where Hyundai/Kia auto-relock after 30s if no door opens.
             do {
-                let status = try await oem.fetchVehicleStatus(
+                let cachedStatus = try await oem.fetchVehicleStatus(
                     vin: vin,
-                    cached: false,
+                    cached: true,
                     bypassLocalTTL: true
                 )
-                latestStatus = status
-                if Self.isCommandConfirmed(pendingCommand, status: status) {
+                latestStatus = cachedStatus
+                if Self.isCommandConfirmed(pendingCommand, status: cachedStatus) {
                     confirmed = true
-                    logger.info("Command confirmation (\(pendingCommand)) succeeded for \(vin.prefix(8)) on attempt \(attempt)/\(maxAttempts)")
+                    logger.info("Command confirmation (\(pendingCommand)) succeeded for \(vin.prefix(8)) on attempt \(attempt)/\(totalAttempts) (cached)")
                     break
                 }
-                logger.info("Command confirmation (\(pendingCommand)) pending for \(vin.prefix(8)) (attempt \(attempt)/\(maxAttempts))")
             } catch let error as APIError where Self.isTransientCommandPollError(error) {
-                logger.info("Command confirmation (\(pendingCommand)) transient poll error for \(vin.prefix(8)) (attempt \(attempt)/\(maxAttempts)): \(error.message)")
+                logger.info("Command confirmation (\(pendingCommand)) transient cached poll error for \(vin.prefix(8)) (attempt \(attempt)/\(totalAttempts)): \(error.message)")
             } catch {
-                logger.warning("Command confirmation (\(pendingCommand)) failed for \(vin.prefix(8)): \(error)")
+                logger.warning("Command confirmation (\(pendingCommand)) cached poll failed for \(vin.prefix(8)): \(error)")
                 terminalErrorMessage = Self.conciseErrorMessage(error)
                 break
             }
 
-            if attempt < maxAttempts {
+            // 2. Periodically run a live vehicle refresh for OEMs/commands that don't
+            // push immediately into server cache, without spamming HT_533 on every tick.
+            let shouldPollLive = attempt % 3 == 0 || attempt == totalAttempts
+            if shouldPollLive {
+                do {
+                    let liveStatus = try await oem.fetchVehicleStatus(
+                        vin: vin,
+                        cached: false,
+                        bypassLocalTTL: true
+                    )
+                    latestStatus = liveStatus
+                    if Self.isCommandConfirmed(pendingCommand, status: liveStatus) {
+                        confirmed = true
+                        logger.info("Command confirmation (\(pendingCommand)) succeeded for \(vin.prefix(8)) on attempt \(attempt)/\(totalAttempts) (live)")
+                        break
+                    }
+                } catch let error as APIError where Self.isTransientCommandPollError(error) {
+                    logger.info("Command confirmation (\(pendingCommand)) transient live poll error for \(vin.prefix(8)) (attempt \(attempt)/\(totalAttempts)): \(error.message)")
+                } catch {
+                    logger.warning("Command confirmation (\(pendingCommand)) live poll failed for \(vin.prefix(8)): \(error)")
+                    terminalErrorMessage = Self.conciseErrorMessage(error)
+                    break
+                }
+            }
+
+            let syncDesc = latestStatus.syncDate.map { ISO8601DateFormatter().string(from: $0) } ?? "nil"
+            logger.info("Command confirmation (\(pendingCommand)) pending for \(vin.prefix(8)) (attempt \(attempt)/\(totalAttempts), live=\(shouldPollLive)): lock=\(latestStatus.lockStatus.rawValue) climate=\(latestStatus.climateStatus.airControlOn) charging=\(latestStatus.evStatus?.charging ?? false) sync=\(syncDesc)")
+
+            if attempt < totalAttempts {
                 await sleep(retryDelaySeconds)
             }
         }
@@ -435,22 +471,30 @@ public actor LiveActivityEngine {
             return
         }
 
-        // Failure or confirmation timeout.
-        let detail = terminalErrorMessage ?? "Not confirmed by vehicle"
-        logger.warning("Command confirmation (\(pendingCommand)) ended without confirmation for \(vin.prefix(8)): \(detail)")
-        let failedProgress = EncryptedCommandProgressPayload(
+        // Terminal OEM error vs. soft confirmation timeout (the command was already
+        // accepted with HTTP 200; polling simply timed out — e.g. car auto-relocked
+        // after 30s or Bluelink status lagged; see BetterBlue#83).
+        let isHardFailure = terminalErrorMessage != nil
+        let phaseString = isHardFailure ? "failed" : "unconfirmed"
+        let detail = terminalErrorMessage ?? "Sent — awaiting vehicle status"
+        if isHardFailure {
+            logger.warning("Command confirmation (\(pendingCommand)) failed for \(vin.prefix(8)): \(detail)")
+        } else {
+            logger.info("Command confirmation (\(pendingCommand)) timed out for \(vin.prefix(8)) after accepted command")
+        }
+        let outcomeProgress = EncryptedCommandProgressPayload(
             kind: pendingCommand,
-            phase: "failed",
+            phase: phaseString,
             startedAt: startedAt,
             completedAt: now,
             detail: detail
         )
         let shouldRestore = restoreActivityType != nil && restoreActivityType != "command"
         let displayType = shouldRestore ? (restoreActivityType ?? "command") : "command"
-        let failedPayload = EncryptedContentStatePayload(
+        let outcomePayload = EncryptedContentStatePayload(
             status: latestStatus,
             activityType: displayType,
-            activityState: shouldRestore ? "running" : "failed",
+            activityState: shouldRestore ? "running" : (isHardFailure ? "failed" : "running"),
             isRefreshing: false,
             climatePresetName: climatePresetName,
             climatePresetIcon: climatePresetIcon,
@@ -459,12 +503,12 @@ public actor LiveActivityEngine {
             vehicleName: vehicleName,
             chargingColorName: chargingColorName,
             startedAt: startedAt,
-            commandProgress: failedProgress
+            commandProgress: outcomeProgress
         )
         _ = try? await pushEncrypted(
             pushToken: pushToken,
             event: .update,
-            payload: failedPayload
+            payload: outcomePayload
         )
         await sleep(confirmationDisplaySeconds)
         if Task.isCancelled { return }
@@ -495,8 +539,8 @@ public actor LiveActivityEngine {
             _ = try? await pushEncrypted(
                 pushToken: pushToken,
                 event: .end,
-                payload: failedPayload,
-                dismissalDate: Date().addingTimeInterval(12)
+                payload: outcomePayload,
+                dismissalDate: Date().addingTimeInterval(isHardFailure ? 12 : 8)
             )
         }
     }

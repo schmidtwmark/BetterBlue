@@ -1206,18 +1206,19 @@ final class LiveActivityManager {
             }
 
         case .failure(let error):
+            let isVerificationTimeout = (error as? APIError)?.errorType == .statusVerificationTimeout
             state.commandProgress = LiveActivityCommandProgress(
                 kind: session.kind,
-                phase: .failed,
+                phase: isVerificationTimeout ? .unconfirmed : .failed,
                 startedAt: session.startedAt,
                 completedAt: completedAt,
-                detail: Self.conciseCommandError(error)
+                detail: isVerificationTimeout ? "Sent — awaiting vehicle status" : Self.conciseCommandError(error)
             )
             if !session.hadPreexistingActivity {
-                state.activityState = .failed
+                state.activityState = isVerificationTimeout ? .running : .failed
                 await liveActivity.update(ActivityContent(state: state, staleDate: nil))
                 try? await Task.sleep(for: .seconds(2.0))
-                await endCommandActivity(liveActivity, finalState: state, dismissAfter: 10)
+                await endCommandActivity(liveActivity, finalState: state, dismissAfter: isVerificationTimeout ? 8 : 10)
             } else {
                 await liveActivity.update(ActivityContent(state: state, staleDate: liveActivity.content.staleDate))
                 try? await Task.sleep(for: .seconds(2.8))
@@ -2254,6 +2255,17 @@ public enum LiveActivityCommandKind: String, Codable, Hashable, Sendable {
         }
     }
 
+    public var sentTitle: String {
+        switch self {
+        case .lock: return "Lock Sent"
+        case .unlock: return "Unlock Sent"
+        case .startCharge: return "Start Charge Sent"
+        case .stopCharge: return "Stop Charge Sent"
+        case .startClimate: return "Climate Sent"
+        case .stopClimate: return "Stop Climate Sent"
+        }
+    }
+
     public var failedTitle: String {
         switch self {
         case .lock: return "Lock Failed"
@@ -2307,6 +2319,7 @@ public enum LiveActivityCommandKind: String, Codable, Hashable, Sendable {
 public enum LiveActivityCommandPhase: String, Codable, Hashable, Sendable {
     case inProgress
     case succeeded
+    case unconfirmed
     case failed
 }
 
@@ -2335,6 +2348,7 @@ public struct LiveActivityCommandProgress: Codable, Hashable, Sendable {
         switch phase {
         case .inProgress: return kind.inProgressTitle
         case .succeeded: return kind.succeededTitle
+        case .unconfirmed: return kind.sentTitle
         case .failed: return kind.failedTitle
         }
     }
@@ -2343,7 +2357,7 @@ public struct LiveActivityCommandProgress: Codable, Hashable, Sendable {
         switch phase {
         case .inProgress:
             return now.timeIntervalSince(startedAt) > 75
-        case .succeeded, .failed:
+        case .succeeded, .unconfirmed, .failed:
             return now.timeIntervalSince(completedAt ?? startedAt) > 15
         }
     }
@@ -2407,6 +2421,9 @@ public struct VehicleActivityAttributes: ActivityAttributes {
         /// Transient in-flight / just-completed command progress (e.g. Locking,
         /// Unlocking, Starting Charge from Siri, Widgets, or Control Center).
         public var commandProgress: LiveActivityCommandProgress?
+        /// Remote climate runtime duration in minutes (default 10) for countdown
+        /// progress ring and remaining-time display.
+        public var climateDurationMinutes: Int?
 
         /// Non-identifying stand-in status used for push-to-start placeholders
         /// and as the cleartext shell when `encryptedPayload` carries the real state.
@@ -2443,7 +2460,8 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             chargingColorName: String? = nil,
             startedAt: Date? = nil,
             encryptedPayload: String? = nil,
-            commandProgress: LiveActivityCommandProgress? = nil
+            commandProgress: LiveActivityCommandProgress? = nil,
+            climateDurationMinutes: Int? = nil
         ) {
             self.status = status
             self.activityType = activityType
@@ -2458,6 +2476,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             self.startedAt = startedAt
             self.encryptedPayload = encryptedPayload
             self.commandProgress = commandProgress
+            self.climateDurationMinutes = climateDurationMinutes
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -2474,6 +2493,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             case startedAt
             case encryptedPayload
             case commandProgress
+            case climateDurationMinutes
         }
 
         public init(from decoder: Decoder) throws {
@@ -2505,6 +2525,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             self.chargingColorName = try container.decodeIfPresent(String.self, forKey: .chargingColorName)
             self.startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
             self.commandProgress = try container.decodeIfPresent(LiveActivityCommandProgress.self, forKey: .commandProgress)
+            self.climateDurationMinutes = try container.decodeIfPresent(Int.self, forKey: .climateDurationMinutes)
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -2527,6 +2548,7 @@ public struct VehicleActivityAttributes: ActivityAttributes {
             try container.encodeIfPresent(chargingColorName, forKey: .chargingColorName)
             try container.encodeIfPresent(startedAt, forKey: .startedAt)
             try container.encodeIfPresent(commandProgress, forKey: .commandProgress)
+            try container.encodeIfPresent(climateDurationMinutes, forKey: .climateDurationMinutes)
         }
 
         private nonisolated static let decryptDiagnosticKey = "LiveActivity.lastDecryptDiagnostic"
