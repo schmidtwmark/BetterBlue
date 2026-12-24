@@ -544,10 +544,9 @@ final class LiveActivityManager {
         let existingState = existingActivity?.content.state.resolved()
         let existingType = existingState?.activityType
 
-        // Don't interrupt an active transient command progress card (e.g. Lock/Unlock
-        // from Siri/Widgets) while the command is still in flight.
-        if existingType == .command,
-           let progress = existingState?.commandProgress,
+        // Don't interrupt any in-flight command progress card (Start Climate,
+        // Start Charge, Lock, Unlock, Stop) while confirmation is still running.
+        if let progress = existingState?.commandProgress,
            !progress.isExpired() {
             return
         }
@@ -804,7 +803,8 @@ final class LiveActivityManager {
         for vehicle: BBVehicle,
         kind: LiveActivityCommandKind,
         climatePresetName: String? = nil,
-        climatePresetIcon: String? = nil
+        climatePresetIcon: String? = nil,
+        climateDurationMinutes: Int? = nil
     ) async -> CommandProgressSession? {
         #if canImport(ActivityKit)
         guard AppSettings.liveLiveActivitiesEnabled() else { return nil }
@@ -825,6 +825,9 @@ final class LiveActivityManager {
             if kind == .startClimate {
                 updatedState.climatePresetName = climatePresetName ?? currentState.climatePresetName
                 updatedState.climatePresetIcon = climatePresetIcon ?? currentState.climatePresetIcon
+                if let climateDurationMinutes {
+                    updatedState.climateDurationMinutes = climateDurationMinutes
+                }
             }
             nonisolated(unsafe) let activity = existing
             await activity.update(ActivityContent(state: updatedState, staleDate: existing.content.staleDate))
@@ -857,7 +860,8 @@ final class LiveActivityManager {
             vehicleName: vehicle.displayName,
             chargingColorName: vehicle.chargingColorName,
             startedAt: now,
-            commandProgress: progress
+            commandProgress: progress,
+            climateDurationMinutes: climateDurationMinutes
         )
         let attributes = VehicleActivityAttributes(
             vehicleName: vehicle.displayName,

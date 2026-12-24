@@ -850,10 +850,7 @@ struct DynamicIslandExpandedContentView: View {
                                 .lineLimit(1)
                         } else {
                             HStack(spacing: 4) {
-                                Text(timerInterval: climateTimerRange, countsDown: true)
-                                    .monospacedDigit()
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                LiveActivityCountdownText(range: climateTimerRange)
                                 Text("remaining")
                             }
                             .font(.caption)

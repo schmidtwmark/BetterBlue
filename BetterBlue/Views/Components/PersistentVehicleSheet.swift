@@ -1620,13 +1620,17 @@ struct PersistentVehicleSheet: View {
             for: bbVehicle,
             kind: targetLocked ? .lock : .unlock
         )
+        var handedOffToServer = false
         do {
             if targetLocked {
                 try await account.lockVehicle(bbVehicle, modelContext: context)
             } else {
                 try await account.unlockVehicle(bbVehicle, modelContext: context)
             }
-            await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
+            handedOffToServer = await LiveActivityManager.shared.handOffCommandConfirmationToServer(progressSession)
+            if !handedOffToServer {
+                await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
+            }
             let target: VehicleStatus.LockStatus = targetLocked ? .locked : .unlocked
             try await bbVehicle.waitForStatusChange(
                 modelContext: context,
@@ -1637,9 +1641,13 @@ struct PersistentVehicleSheet: View {
             )
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
-            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+            if !handedOffToServer {
+                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+            }
         } catch {
-            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
+            if !handedOffToServer {
+                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
+            }
             handleError(error, action: targetLocked ? "Lock \(bbVehicle.displayName)" : "Unlock \(bbVehicle.displayName)")
         }
     }
@@ -1660,6 +1668,7 @@ struct PersistentVehicleSheet: View {
             for: bbVehicle,
             kind: start ? .startCharge : .stopCharge
         )
+        var handedOffToServer = false
         do {
             if start {
                 try await account.startCharge(bbVehicle, modelContext: context)
@@ -1671,7 +1680,10 @@ struct PersistentVehicleSheet: View {
                     for: bbVehicle, modelContext: context, cached: false
                 )
             }
-            await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
+            handedOffToServer = await LiveActivityManager.shared.handOffCommandConfirmationToServer(progressSession)
+            if !handedOffToServer {
+                await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
+            }
             // Charging state propagates slowest through the backends —
             // give it a longer window.
             try await bbVehicle.waitForStatusChange(
@@ -1685,9 +1697,13 @@ struct PersistentVehicleSheet: View {
             )
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
-            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+            if !handedOffToServer {
+                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+            }
         } catch {
-            await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
+            if !handedOffToServer {
+                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
+            }
             handleError(error, action: start ? "Start Charging \(bbVehicle.displayName)" : "Stop Charging \(bbVehicle.displayName)")
         }
     }
@@ -1709,13 +1725,21 @@ struct PersistentVehicleSheet: View {
         }
         let context = modelContext
         let preset = explicitPreset ?? selectedClimatePreset
+        let resolvedOptions = options ?? preset?.climateOptions
+            ?? ClimateOptions(preferredUnits: appSettings.preferredTemperatureUnit)
+        let progressSession = await LiveActivityManager.shared.beginCommandProgress(
+            for: bbVehicle,
+            kind: start ? .startClimate : .stopClimate,
+            climatePresetName: start ? preset?.name : nil,
+            climatePresetIcon: start ? preset?.iconName : nil,
+            climateDurationMinutes: start ? resolvedOptions.duration : nil
+        )
+        var handedOffToServer = false
         do {
             if start {
-                let climateOptions = options ?? preset?.climateOptions
-                    ?? ClimateOptions(preferredUnits: appSettings.preferredTemperatureUnit)
                 try await account.startClimate(
                     bbVehicle,
-                    options: climateOptions,
+                    options: resolvedOptions,
                     modelContext: context,
                     presetName: preset?.name,
                     presetIcon: preset?.iconName
@@ -1726,6 +1750,10 @@ struct PersistentVehicleSheet: View {
                     for: bbVehicle, modelContext: context, cached: false
                 )
             }
+            handedOffToServer = await LiveActivityManager.shared.handOffCommandConfirmationToServer(progressSession)
+            if !handedOffToServer {
+                await LiveActivityManager.shared.updateCommandProgressDetail(progressSession, detail: "Confirming…")
+            }
             try await bbVehicle.waitForStatusChange(
                 modelContext: context,
                 condition: { $0.climateStatus.airControlOn == start },
@@ -1735,7 +1763,13 @@ struct PersistentVehicleSheet: View {
             )
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
+            if !handedOffToServer {
+                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+            }
         } catch {
+            if !handedOffToServer {
+                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .failure(error))
+            }
             handleError(error, action: start ? "Start Climate \(bbVehicle.displayName)" : "Stop Climate \(bbVehicle.displayName)")
         }
     }

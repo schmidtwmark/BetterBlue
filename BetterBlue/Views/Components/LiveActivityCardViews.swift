@@ -21,6 +21,30 @@ enum LiveActivityWheelMode {
     case solid
 }
 
+/// Fixed-width countdown timer (`10:00 → 0:00`) safe for WidgetKit / ActivityKit
+/// Lock Screen and Expanded Dynamic Island `HStack`s.
+///
+/// Never apply `.fixedSize(horizontal: true, vertical: false)` directly to
+/// `Text(timerInterval:)` in ActivityKit — the archived widget renderer expands
+/// it greedily and can blow out the entire Lock Screen card layout. Using a
+/// hidden `"10:00"` template locks the layout width cleanly while the live
+/// timer paints in place.
+struct LiveActivityCountdownText: View {
+    let range: ClosedRange<Date>
+
+    var body: some View {
+        Text("10:00")
+            .monospacedDigit()
+            .hidden()
+            .overlay(alignment: .leading) {
+                Text(timerInterval: range, countsDown: true)
+                    .monospacedDigit()
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(1)
+            }
+    }
+}
+
 /// Circular progress wheel used across Lock Screen, Expanded Dynamic Island,
 /// Compact Leading, and Minimal slots. Driven natively by ActivityKit's
 /// `ProgressView(timerInterval:)` so rings animate smoothly without app wakeups.
@@ -56,6 +80,7 @@ struct LiveActivityProgressWheel: View {
                     }
                     .progressViewStyle(.circular)
                     .tint(tint)
+                    .frame(width: size, height: size)
                 } else {
                     TimelineView(.periodic(from: .now, by: 0.25)) { context in
                         let total = max(1, range.upperBound.timeIntervalSince(range.lowerBound))
@@ -78,6 +103,7 @@ struct LiveActivityProgressWheel: View {
                     }
                     .progressViewStyle(.circular)
                     .tint(tint)
+                    .frame(width: size, height: size)
                 } else {
                     TimelineView(.periodic(from: .now, by: 0.25)) { context in
                         let elapsed = max(0, context.date.timeIntervalSince(startedAt))
@@ -210,10 +236,7 @@ struct LiveActivityClimateCardBody: View {
                         .lineLimit(2)
                 } else {
                     HStack(spacing: 4) {
-                        Text(timerInterval: climateTimerRange, countsDown: true)
-                            .monospacedDigit()
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: true, vertical: false)
+                        LiveActivityCountdownText(range: climateTimerRange)
                         Text("remaining")
                     }
                     .font(.caption)

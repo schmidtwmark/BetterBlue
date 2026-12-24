@@ -624,6 +624,19 @@ extension BBAccount {
 
         let status = try await fetchVehicleStatus(for: vehicle, modelContext: modelContext, cached: cached)
         guard vehicle.isLive else { throw CancellationError() }
+        // Don't let a stale cached OEM snapshot (e.g. Hyundai US's cached endpoint
+        // stuck on a months-old reading) overwrite a newer live reading already
+        // stored on the vehicle.
+        if cached,
+           let incomingSync = status.syncDate,
+           let existingSync = vehicle.syncDate,
+           incomingSync < existingSync {
+            BBLogger.warning(
+                .api,
+                "BBAccount: Ignoring older cached status for \(vehicle.vin) (incoming syncDate \(incomingSync) < existing \(existingSync))"
+            )
+            return
+        }
         vehicle.updateStatus(with: status)
         // Manually-created ModelContexts (App Intents, widgets, background
         // wakeups) have autosave disabled by default — persist the updated
@@ -786,24 +799,11 @@ extension BBAccount {
             try await api.sendCommand(for: refreshedVehicle, command: command, authToken: authToken)
         }
 
-        // Start Live Activity monitoring after the command is accepted so a
-        // rejected command doesn't spawn an activity and post-command polling
-        // doesn't race ahead of the command itself (BetterBlue#132).
-        let activityType: LiveActivityType = switch command {
-        case .startClimate: .climate
-        case .startCharge: .charging
-        default: .none
-        }
-
-        if activityType != .none, bbVehicle.isLive {
-            LiveActivityManager.shared.startCommandActivity(
-                for: bbVehicle,
-                type: activityType,
-                modelContext: modelContext,
-                climatePresetName: climatePresetName,
-                climatePresetIcon: climatePresetIcon
-            )
-        }
+        // Command Live Activity lifecycles are managed by each command caller
+        // (`PersistentVehicleSheet`, `VehicleAppIntents`) via `beginCommandProgress`
+        // and `handOffCommandConfirmationToServer` / `finishCommandProgress` so
+        // pending commands show progress first and never get clobbered by a
+        // premature running state before the vehicle confirms.
     }
 
     @MainActor
