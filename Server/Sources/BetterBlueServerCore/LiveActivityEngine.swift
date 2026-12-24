@@ -908,7 +908,16 @@ public actor LiveActivityEngine {
             dismissalDate: dismissalDate?.timeIntervalSince1970,
             alert: alert
         )
-        return await relayClient.pushLiveActivity(request)
+        let result = await relayClient.pushLiveActivity(request)
+        switch result {
+        case .sent:
+            break
+        case .invalidToken(let reason):
+            logger.warning("Live Activity push (\(event.rawValue)) rejected with invalid token \(pushToken.prefix(12))...: \(reason)")
+        case .failed(let code, let message):
+            logger.warning("Live Activity push (\(event.rawValue)) failed (\(code)) for \(pushToken.prefix(12))...: \(message)")
+        }
+        return result
     }
 
     // MARK: - Adaptive Intervals
