@@ -92,8 +92,72 @@ struct BetterBlueApp: App {
                             handleDeepLink(url)
                         }
                         .task {
+                            let env = ProcessInfo.processInfo.environment
+                            if let redact = env["SIM_REDACT_MAP"] {
+                                AppSettings.shared.redactMapForScreenshots = (redact == "1" || redact == "true")
+                                let ctx = container.mainContext
+                                let existingAccounts = (try? ctx.fetch(FetchDescriptor<BBAccount>())) ?? []
+                                let account: BBAccount
+                                if let first = existingAccounts.first {
+                                    account = first
+                                } else {
+                                    let created = BBAccount(
+                                        username: "demo@betterblue.test",
+                                        password: "demo",
+                                        refreshToken: "",
+                                        pin: "1234",
+                                        brand: .fake,
+                                        region: .usa
+                                    )
+                                    ctx.insert(created)
+                                    account = created
+                                }
+                                let existingVehicles = (try? ctx.fetch(FetchDescriptor<BBVehicle>())) ?? []
+                                if existingVehicles.isEmpty {
+                                    let sample = Vehicle(
+                                        vin: "KM8KR4AE8PU000001",
+                                        regId: "REG000001",
+                                        model: "2023 IONIQ 5",
+                                        accountId: account.id,
+                                        fuelType: .electric,
+                                        generation: 2,
+                                        odometer: Distance(length: 21605, units: .miles)
+                                    )
+                                    let bbVehicle = BBVehicle(from: sample)
+                                    bbVehicle.account = account
+                                    bbVehicle.customName = "IONIQ 5"
+                                    bbVehicle.updateStatus(with: VehicleStatus(
+                                        vin: sample.vin,
+                                        gasRange: nil,
+                                        evStatus: VehicleStatus.EVStatus(
+                                            charging: false,
+                                            chargeSpeed: 0,
+                                            evRange: VehicleStatus.FuelRange(
+                                                range: Distance(length: 238, units: .miles),
+                                                percentage: 78
+                                            ),
+                                            plugType: .unplugged,
+                                            chargeTime: .seconds(0),
+                                            targetSocAC: 90,
+                                            targetSocDC: 80
+                                        ),
+                                        location: VehicleStatus.Location(latitude: 37.7749, longitude: -122.4194),
+                                        lockStatus: .locked,
+                                        climateStatus: VehicleStatus.ClimateStatus(
+                                            defrostOn: false,
+                                            airControlOn: false,
+                                            steeringWheelHeatingOn: false,
+                                            temperature: Temperature(value: 72, units: .fahrenheit)
+                                        ),
+                                        odometer: Distance(length: 21605, units: .miles),
+                                        syncDate: Date()
+                                    ))
+                                    ctx.insert(bbVehicle)
+                                }
+                                try? ctx.save()
+                            }
                             let args = ProcessInfo.processInfo.arguments
-                            let envScenario = ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"]
+                            let envScenario = env["SIM_LIVE_ACTIVITY"]
                             let argScenario = args.firstIndex(of: "--sim-live-activity").flatMap {
                                 $0 + 1 < args.count ? args[$0 + 1] : nil
                             }
@@ -174,6 +238,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         #if DEBUG
         let skipNotificationPrompt = ProcessInfo.processInfo.arguments.contains("--sim-live-activity")
             || ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] != nil
+            || ProcessInfo.processInfo.environment["SIM_REDACT_MAP"] != nil
         #else
         let skipNotificationPrompt = false
         #endif

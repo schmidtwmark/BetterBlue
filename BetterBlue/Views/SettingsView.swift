@@ -230,6 +230,15 @@ struct SettingsView: View {
                 Section {
                     Toggle("Debug Mode", isOn: $appSettings.debugModeEnabled)
 
+                    Toggle(isOn: $appSettings.redactMapForScreenshots) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Redact Map for Screenshots")
+                            Text("Blurs the map background to hide your vehicle's location")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     if appSettings.debugModeEnabled {
                         #if DEBUG
                             NavigationLink("Map Centering Debug") {

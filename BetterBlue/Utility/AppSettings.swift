@@ -210,6 +210,7 @@ class AppSettings {
     private let notificationsEnabledKey = "NotificationsEnabled"
     private let widgetRefreshIntervalKey = "WidgetRefreshInterval"
     private let debugModeEnabledKey = "DebugModeEnabled"
+    private let redactMapForScreenshotsKey = "RedactMapForScreenshots"
     private let liveActivitiesEnabledKey = "LiveActivitiesEnabled"
     private let nightlyChargeCheckEnabledKey = "NightlyChargeCheckEnabled"
     private let nightlyChargeCheckMinutesKey = "NightlyChargeCheckMinutes"
@@ -398,6 +399,14 @@ class AppSettings {
         }
     }
 
+    /// Blurs the map background so users can share screenshots without revealing
+    /// where their vehicle is parked.
+    var redactMapForScreenshots: Bool {
+        didSet {
+            userDefaults.set(redactMapForScreenshots, forKey: redactMapForScreenshotsKey)
+        }
+    }
+
     var liveActivitiesEnabled: Bool {
         didSet {
             userDefaults.set(liveActivitiesEnabled, forKey: liveActivitiesEnabledKey)
@@ -478,6 +487,8 @@ class AppSettings {
         } else {
             debugModeEnabled = userDefaults.bool(forKey: debugModeEnabledKey)
         }
+
+        redactMapForScreenshots = userDefaults.bool(forKey: redactMapForScreenshotsKey)
 
         // Live Activities is a beta feature, disabled by default
         liveActivitiesEnabled = userDefaults.bool(forKey: liveActivitiesEnabledKey)

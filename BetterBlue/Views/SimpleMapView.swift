@@ -60,11 +60,13 @@ struct SimpleMapView: View {
     @State private var mapPosition: MapCameraPosition = .automatic
     /// Flies the camera back to the vehicle (see `CameraFlight`).
     @State private var pilot = CameraPilot()
+    @State private var appSettings = AppSettings.shared
 
     var body: some View {
+        let isRedacted = appSettings.redactMapForScreenshots
         // Panning and zooming only: turned or tilted, the map would bring
         // up a compass of its own where the settings button is.
-        Map(position: $mapPosition, interactionModes: [.pan, .zoom]) {
+        Map(position: $mapPosition, interactionModes: isRedacted ? [] : [.pan, .zoom]) {
             if let vehicle = currentVehicle, let coordinate = vehicle.coordinate {
                 Annotation(vehicle.displayName, coordinate: coordinate) {
                     VehicleMapMarker(
@@ -88,6 +90,16 @@ struct SimpleMapView: View {
             bottom: sheetInsets.bottom + canvasSlack.bottom,
             trailing: sheetInsets.trailing + canvasSlack.trailing
         ))
+        .blur(radius: isRedacted ? 22 : 0, opaque: true)
+        .overlay {
+            if isRedacted {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: isRedacted)
         .ignoresSafeArea(.all)
         // As the map moves, not once it comes to rest: the recenter
         // button is there as soon as the user has the map off the
