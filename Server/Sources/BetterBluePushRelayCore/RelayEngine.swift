@@ -282,6 +282,8 @@ public actor RelayEngine {
         let dismissalEpoch: Int? = if let d = req.dismissalDate, d.isFinite { Int(d) } else { nil }
         let expirySec = nowSec + 5 * 60
 
+        let resolvedPriority: Int = (event == .update && req.priority == 5) ? 5 : 10
+
         let result: APNSSendResult
         switch event {
         case .start:
@@ -306,6 +308,7 @@ public actor RelayEngine {
                 staleDateEpoch: staleEpoch,
                 dismissalDateEpoch: dismissalEpoch,
                 alert: req.alert,
+                priority: resolvedPriority,
                 expiryEpochSeconds: expirySec
             )
         }
@@ -313,7 +316,7 @@ public actor RelayEngine {
         switch result {
         case .sent:
             totalLiveActivityPushesRelayed += 1
-            logger.info("Relayed Live Activity \(event.rawValue) push to \(token.prefix(12))...")
+            logger.info("Relayed Live Activity \(event.rawValue) push (p=\(resolvedPriority)) to \(token.prefix(12))...")
             return .ok(SuccessResponse())
         case .payloadTooLarge:
             return .payloadTooLarge(ErrorResponse(error: "Payload exceeds 4096-byte APNs limit"))

@@ -32,6 +32,7 @@ private actor MockAPNSSender: APNSSender {
         let contentState: JSONValue
         let staleDate: Int?
         let dismissalDate: Int?
+        let priority: Int
     }
     struct WidgetCall: Sendable, Equatable {
         let token: String
@@ -94,6 +95,7 @@ private actor MockAPNSSender: APNSSender {
         staleDateEpoch: Int?,
         dismissalDateEpoch: Int?,
         alert: LiveActivityAlert?,
+        priority: Int,
         expiryEpochSeconds: Int
     ) async -> APNSSendResult {
         liveUpdateCalls.append(LiveUpdateCall(
@@ -101,7 +103,8 @@ private actor MockAPNSSender: APNSSender {
             event: event,
             contentState: contentState,
             staleDate: staleDateEpoch,
-            dismissalDate: dismissalDateEpoch
+            dismissalDate: dismissalDateEpoch,
+            priority: priority
         ))
         return nextResultsByToken[deviceToken] ?? .sent
     }

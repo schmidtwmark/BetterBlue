@@ -664,6 +664,18 @@ public actor SQLiteServerStore {
         try stepDone(stmt)
     }
 
+    public func markLiveActivityPolled(pushToken: String, now: Date = Date()) throws {
+        let stmt = try prepare("""
+            UPDATE live_activity_registrations
+            SET last_polled_at = ?
+            WHERE push_token = ?;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970)
+        bindText(stmt, 2, pushToken)
+        try stepDone(stmt)
+    }
+
     // MARK: - Widget Push Registrations
 
     public func upsertWidgetToken(_ reg: WidgetRegistration) throws {

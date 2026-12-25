@@ -128,6 +128,37 @@ public actor LiveActivityEngine {
     /// VINs currently undergoing command confirmation so periodic `tick()` does not
     /// overwrite an overlaid command progress state before confirmation completes.
     private var confirmingVINs: Set<String> = []
+    /// Display-relevant snapshot last pushed per Live Activity token so unchanged
+    /// periodic polls (especially 45s climate checks where SwiftUI already runs the
+    /// countdown locally) don't waste APNs Live Activity budget.
+    private var lastPushedFingerprintByToken: [String: DisplayFingerprint] = [:]
+
+    private struct DisplayFingerprint: Equatable {
+        let activityType: String
+        let airControlOn: Bool
+        let temperatureTenths: Int
+        let charging: Bool
+        let pluggedIn: Bool
+        let waitingForSchedule: Bool
+        let socPercent: Int
+        let rangeRounded: Int
+        let chargeSpeedTenths: Int
+        let chargeMinutes: Int
+
+        init(activityType: String, status: VehicleStatus) {
+            self.activityType = activityType
+            self.airControlOn = status.climateStatus.airControlOn
+            self.temperatureTenths = Int((status.climateStatus.temperature.value * 10).rounded())
+            self.charging = status.evStatus?.charging == true
+            self.pluggedIn = status.evStatus?.pluggedIn == true
+            self.waitingForSchedule = status.evStatus?.isWaitingForScheduledCharge == true
+            self.socPercent = Int((status.evStatus?.evRange.percentage ?? 0).rounded())
+            self.rangeRounded = Int((status.evStatus?.evRange.range.length ?? 0).rounded())
+            self.chargeSpeedTenths = Int(((status.evStatus?.chargeSpeed ?? 0) * 10).rounded())
+            let seconds = status.evStatus?.chargeTime.components.seconds ?? 0
+            self.chargeMinutes = Int(seconds / 60)
+        }
+    }
 
     public init(
         store: SQLiteServerStore,
@@ -374,12 +405,19 @@ public actor LiveActivityEngine {
                     startedAt: now,
                     commandProgress: nil
                 )
-                _ = try? await pushEncrypted(
+                let sent = await pushCommandConfirmation(
+                    pendingCommand: pendingCommand,
                     pushToken: pushToken,
                     event: .update,
                     payload: runningPayload,
                     staleDate: now.addingTimeInterval(staleInterval)
                 )
+                if sent {
+                    lastPushedFingerprintByToken[pushToken] = DisplayFingerprint(
+                        activityType: persistentType,
+                        status: latestStatus
+                    )
+                }
 
                 // Register persistent Live Activity so normal adaptive polling continues
                 // with the exact confirmation `startedAt`.
@@ -423,7 +461,8 @@ public actor LiveActivityEngine {
                 startedAt: startedAt,
                 commandProgress: succeededProgress
             )
-            _ = try? await pushEncrypted(
+            await pushCommandConfirmation(
+                pendingCommand: pendingCommand,
                 pushToken: pushToken,
                 event: .update,
                 payload: confirmPayload,
@@ -451,17 +490,26 @@ public actor LiveActivityEngine {
                     startedAt: startedAt,
                     commandProgress: nil
                 )
-                _ = try? await pushEncrypted(
+                let sent = await pushCommandConfirmation(
+                    pendingCommand: pendingCommand,
                     pushToken: pushToken,
                     event: .update,
                     payload: restoredPayload,
                     staleDate: Date().addingTimeInterval(staleInterval)
                 )
+                if sent {
+                    lastPushedFingerprintByToken[pushToken] = DisplayFingerprint(
+                        activityType: restoreType,
+                        status: latestStatus
+                    )
+                }
             } else {
                 if stopsType != nil {
                     try? await store.deleteLiveActivity(pushToken: pushToken)
                 }
-                _ = try? await pushEncrypted(
+                lastPushedFingerprintByToken.removeValue(forKey: pushToken)
+                await pushCommandConfirmation(
+                    pendingCommand: pendingCommand,
                     pushToken: pushToken,
                     event: .end,
                     payload: confirmPayload,
@@ -505,7 +553,8 @@ public actor LiveActivityEngine {
             startedAt: startedAt,
             commandProgress: outcomeProgress
         )
-        _ = try? await pushEncrypted(
+        await pushCommandConfirmation(
+            pendingCommand: pendingCommand,
             pushToken: pushToken,
             event: .update,
             payload: outcomePayload
@@ -529,19 +578,57 @@ public actor LiveActivityEngine {
                 startedAt: startedAt,
                 commandProgress: nil
             )
-            _ = try? await pushEncrypted(
+            let sent = await pushCommandConfirmation(
+                pendingCommand: pendingCommand,
                 pushToken: pushToken,
                 event: .update,
                 payload: restoredPayload,
                 staleDate: Date().addingTimeInterval(staleInterval)
             )
+            if sent {
+                lastPushedFingerprintByToken[pushToken] = DisplayFingerprint(
+                    activityType: restoreType,
+                    status: latestStatus
+                )
+            }
         } else {
-            _ = try? await pushEncrypted(
+            lastPushedFingerprintByToken.removeValue(forKey: pushToken)
+            await pushCommandConfirmation(
+                pendingCommand: pendingCommand,
                 pushToken: pushToken,
                 event: .end,
                 payload: outcomePayload,
                 dismissalDate: Date().addingTimeInterval(isHardFailure ? 12 : 8)
             )
+        }
+    }
+
+    @discardableResult
+    private func pushCommandConfirmation(
+        pendingCommand: String,
+        pushToken: String,
+        event: LiveActivityPushEvent,
+        payload: EncryptedContentStatePayload,
+        staleDate: Date? = nil,
+        dismissalDate: Date? = nil
+    ) async -> Bool {
+        do {
+            let result = try await pushEncrypted(
+                pushToken: pushToken,
+                event: event,
+                payload: payload,
+                staleDate: staleDate,
+                dismissalDate: dismissalDate,
+                priority: 10
+            )
+            if result == .sent {
+                logger.info("Sent command confirmation (\(pendingCommand)) \(event.rawValue) push to \(pushToken.prefix(12))...")
+                return true
+            }
+            return false
+        } catch {
+            logger.error("Failed encrypting/sending command confirmation (\(pendingCommand)) \(event.rawValue) push to \(pushToken.prefix(12))...: \(error)")
+            return false
         }
     }
 
@@ -613,6 +700,7 @@ public actor LiveActivityEngine {
     }
 
     public func unregisterToken(_ pushToken: String) async throws {
+        lastPushedFingerprintByToken.removeValue(forKey: pushToken)
         try await store.deleteLiveActivity(pushToken: pushToken)
         logger.info("Unregistered Live Activity update token \(pushToken.prefix(12))...")
     }
@@ -641,6 +729,7 @@ public actor LiveActivityEngine {
             }
             // Expire registrations older than 8 hours (ActivityKit maximum)
             if now.timeIntervalSince(reg.startedAt) >= 8 * 3600 {
+                lastPushedFingerprintByToken.removeValue(forKey: reg.pushToken)
                 try? await store.deleteLiveActivity(pushToken: reg.pushToken)
                 logger.info("Expired 8h Live Activity registration for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8))")
                 ended += 1
@@ -680,6 +769,18 @@ public actor LiveActivityEngine {
                     }
                 }
 
+                let staleInterval = Self.staleIntervalSeconds(activityType: reg.activityType, status: status)
+                let fingerprint = DisplayFingerprint(activityType: reg.activityType, status: status)
+                if stillActive,
+                   reg.activityType != "debug",
+                   lastPushedFingerprintByToken[reg.pushToken] == fingerprint,
+                   let lastPushed = reg.lastPushedAt,
+                   now.timeIntervalSince(lastPushed) < staleInterval * 0.65 {
+                    try? await store.markLiveActivityPolled(pushToken: reg.pushToken, now: now)
+                    skipped += 1
+                    continue
+                }
+
                 let event: LiveActivityPushEvent = stillActive ? .update : .end
                 let nextWakeupCount = reg.wakeupCount + 1
                 let payload = EncryptedContentStatePayload(
@@ -696,13 +797,16 @@ public actor LiveActivityEngine {
                     startedAt: reg.startedAt
                 )
 
-                let staleInterval = Self.staleIntervalSeconds(activityType: reg.activityType, status: status)
+                // Routine periodic ticks use APNs priority 5 so they don't exhaust
+                // iOS's strict high-priority Live Activity budget; ending an activity
+                // uses priority 10 so the card dismisses promptly.
                 let result = try await pushEncrypted(
                     pushToken: reg.pushToken,
                     event: event,
                     payload: payload,
                     staleDate: stillActive ? now.addingTimeInterval(staleInterval) : nil,
-                    dismissalDate: stillActive ? nil : now.addingTimeInterval(60)
+                    dismissalDate: stillActive ? nil : now.addingTimeInterval(60),
+                    priority: stillActive ? 5 : 10
                 )
 
                 let socDesc = status.evStatus.map { "\(Int($0.evRange.percentage.rounded()))%" } ?? "n/a"
@@ -714,15 +818,18 @@ public actor LiveActivityEngine {
                 switch result {
                 case .sent:
                     if stillActive {
+                        lastPushedFingerprintByToken[reg.pushToken] = fingerprint
                         try? await store.markLiveActivityPushed(pushToken: reg.pushToken, now: now)
                         pushed += 1
                         logger.info("Pushed Live Activity update #\(nextWakeupCount) for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): soc=\(socDesc) power=\(powerDesc) range=\(rangeDesc) charging=\(status.evStatus?.charging ?? false) sync=\(syncDesc) nextPoll=\(Int(nextInterval))s")
                     } else {
+                        lastPushedFingerprintByToken.removeValue(forKey: reg.pushToken)
                         try? await store.deleteLiveActivity(pushToken: reg.pushToken)
                         ended += 1
                         logger.info("Ended Live Activity for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): soc=\(socDesc) power=\(powerDesc) sync=\(syncDesc) charging=false")
                     }
                 case .invalidToken(let reason):
+                    lastPushedFingerprintByToken.removeValue(forKey: reg.pushToken)
                     try? await store.deleteLiveActivity(pushToken: reg.pushToken)
                     removedInvalid += 1
                     logger.warning("Removed invalid Live Activity token for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): \(reason)")
@@ -892,7 +999,8 @@ public actor LiveActivityEngine {
         attributes: JSONValue? = nil,
         staleDate: Date? = nil,
         dismissalDate: Date? = nil,
-        alert: LiveActivityAlert? = nil
+        alert: LiveActivityAlert? = nil,
+        priority: Int = 10
     ) async throws -> PushRelayResult {
         let keyBase64 = await auth.liveActivityKeyString()
         let key = try LiveActivityCipher.parseKey(base64: keyBase64)
@@ -906,7 +1014,8 @@ public actor LiveActivityEngine {
             contentState: contentState,
             staleDate: staleDate?.timeIntervalSince1970,
             dismissalDate: dismissalDate?.timeIntervalSince1970,
-            alert: alert
+            alert: alert,
+            priority: priority
         )
         let result = await relayClient.pushLiveActivity(request)
         switch result {
@@ -940,6 +1049,11 @@ public actor LiveActivityEngine {
     }
 
     public static func staleIntervalSeconds(activityType: String, status: VehicleStatus) -> TimeInterval {
+        if activityType == "climate" {
+            // Remote climate runs its countdown locally in SwiftUI; keep a 12-minute
+            // stale window so unchanged 45s status polls don't need redundant pushes.
+            return 12 * 60
+        }
         let base = pollIntervalSeconds(activityType: activityType, lastStatus: status)
         return max(base * 3.5, 180)
     }

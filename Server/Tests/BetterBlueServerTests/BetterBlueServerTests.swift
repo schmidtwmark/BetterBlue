@@ -495,6 +495,7 @@ struct BetterBlueServerTests {
         let pushes1 = await harness.relay.pushes
         #expect(pushes1.count == 1)
         #expect(pushes1[0].event == .update)
+        #expect(pushes1[0].priority == 5)
 
         // Outer contentState must contain ONLY encryptedPayload (zero cleartext leakage)
         let encodedOuter = try JSONEncoder().encode(pushes1[0].contentState)
@@ -873,6 +874,7 @@ struct BetterBlueServerTests {
         let pushesAfterClimate = await harness.relay.pushes
         #expect(pushesAfterClimate.count == 5)
         #expect(pushesAfterClimate[4].event == .update)
+        #expect(pushesAfterClimate[4].priority == 10)
         if case .object(let climateState) = pushesAfterClimate[4].contentState,
            case .string(let climateEnc) = climateState["encryptedPayload"] {
             let climateDecoded = try LiveActivityCipher.decryptJSON(EncryptedContentStatePayload.self, from: climateEnc, key: key)
@@ -883,5 +885,21 @@ struct BetterBlueServerTests {
         } else {
             Issue.record("Expected encryptedPayload on climate confirmation push")
         }
+
+        // 4. Subsequent unchanged climate tick must NOT burn an APNs push, while
+        // turning climate off immediately sends a priority-10 .end push.
+        let t1 = Date().addingTimeInterval(60)
+        let unchangedTick = await harness.liveActivity.tick(now: t1)
+        #expect(unchangedTick.pushed == 0)
+        #expect(unchangedTick.skipped == 1)
+        #expect(await harness.relay.pushes.count == 5)
+
+        harness.oemState.currentStatus.climateStatus.airControlOn = false
+        let endTick = await harness.liveActivity.tick(now: t1.addingTimeInterval(60))
+        #expect(endTick.ended == 1)
+        let pushesAfterEnd = await harness.relay.pushes
+        #expect(pushesAfterEnd.count == 6)
+        #expect(pushesAfterEnd[5].event == .end)
+        #expect(pushesAfterEnd[5].priority == 10)
     }
 }

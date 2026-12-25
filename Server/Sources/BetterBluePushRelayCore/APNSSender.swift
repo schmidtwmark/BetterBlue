@@ -38,6 +38,7 @@ public protocol APNSSender: Sendable {
         staleDateEpoch: Int?,
         dismissalDateEpoch: Int?,
         alert: LiveActivityAlert?,
+        priority: Int,
         expiryEpochSeconds: Int
     ) async -> APNSSendResult
 
@@ -153,11 +154,13 @@ public final class LiveAPNSSender: APNSSender, Sendable {
         staleDateEpoch: Int?,
         dismissalDateEpoch: Int?,
         alert: LiveActivityAlert?,
+        priority: Int = 10,
         expiryEpochSeconds: Int
     ) async -> APNSSendResult {
         guard let client else { return .notConfigured }
         let nowSec = Int(Date().timeIntervalSince1970)
         let apnsEvent: APNSLiveActivityNotificationEvent = (event == .end) ? .end : .update
+        let apnsPriority: APNSPriority = (priority == 5) ? .consideringDevicePower : .immediately
         let apnsDismissal: APNSLiveActivityDismissalDate = if let dismissalDateEpoch {
             .timeIntervalSince1970InSeconds(dismissalDateEpoch)
         } else {
@@ -173,7 +176,7 @@ public final class LiveAPNSSender: APNSSender, Sendable {
         }
         let notification = APNSLiveActivityNotification(
             expiration: .timeIntervalSince1970InSeconds(expiryEpochSeconds),
-            priority: .immediately,
+            priority: apnsPriority,
             appID: bundleID,
             contentState: contentState,
             event: apnsEvent,

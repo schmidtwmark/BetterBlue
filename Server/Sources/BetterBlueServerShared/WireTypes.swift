@@ -93,8 +93,8 @@ public enum LiveActivityPushEvent: String, Codable, Sendable {
 }
 
 /// Stateless E2EE Live Activity push relay request (`POST /liveactivity/push`).
-/// Used by `BetterBlueServer` instances to deliver priority-10 encrypted Live
-/// Activity start, update, and end notifications through Apple APNs.
+/// Used by `BetterBlueServer` instances to deliver encrypted Live Activity
+/// start, update, and end notifications through Apple APNs.
 public struct LiveActivityPushRequest: Codable, Sendable {
     public let pushToken: String?
     public let event: LiveActivityPushEvent?
@@ -104,6 +104,10 @@ public struct LiveActivityPushRequest: Codable, Sendable {
     public let staleDate: Double?
     public let dismissalDate: Double?
     public let alert: LiveActivityAlert?
+    /// Optional APNs priority (`5` for routine background updates that don't
+    /// consume Apple's high-priority Live Activity budget, or `10` for urgent
+    /// transitions like command confirmation / start / end). Defaults to `10`.
+    public let priority: Int?
 
     public init(
         pushToken: String?,
@@ -113,7 +117,8 @@ public struct LiveActivityPushRequest: Codable, Sendable {
         contentState: JSONValue?,
         staleDate: Double? = nil,
         dismissalDate: Double? = nil,
-        alert: LiveActivityAlert? = nil
+        alert: LiveActivityAlert? = nil,
+        priority: Int? = nil
     ) {
         self.pushToken = pushToken
         self.event = event
@@ -123,6 +128,7 @@ public struct LiveActivityPushRequest: Codable, Sendable {
         self.staleDate = staleDate
         self.dismissalDate = dismissalDate
         self.alert = alert
+        self.priority = priority
     }
 }
 
