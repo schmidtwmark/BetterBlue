@@ -687,6 +687,11 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityInten
     static let title: LocalizedStringResource = "Unlock Vehicle"
     static let description = IntentDescription("Unlock your vehicle")
     static let openAppWhenRun: Bool = false
+    // Siri, Control Center and Lock Screen controls can run intents on a
+    // locked device, so commands that open the car, start it or change its
+    // charging need Face ID / passcode first. Lock and the stop-climate
+    // commands stay at the default: they are safe to run while locked.
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(
         title: "Vehicle",
@@ -732,6 +737,8 @@ struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent
     static let title: LocalizedStringResource = "Start Climate Control"
     static let description = IntentDescription("Start climate control for your vehicle")
     static let openAppWhenRun: Bool = false
+    // Remote engine start on ICE/hybrid vehicles. See UnlockVehicleControlIntent.
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Preset", description: "The climate control preset to use")
     var preset: ClimatePresetEntity?
@@ -833,6 +840,7 @@ struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent 
     static let title: LocalizedStringResource = "Start Charging"
     static let description = IntentDescription("Start charging for your vehicle")
     static let openAppWhenRun: Bool = false
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(
         title: "Vehicle",
@@ -878,6 +886,9 @@ struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Charging"
     static let description = IntentDescription("Stop charging for your vehicle")
     static let openAppWhenRun: Bool = false
+    // Unlike stopping climate, stopping a charge is not fail-safe: the car
+    // can be left uncharged for the morning.
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(
         title: "Vehicle",
@@ -923,6 +934,8 @@ struct SetChargeLimitsIntent: AppIntent {
     static let title: LocalizedStringResource = "Set Charge Limits"
     static let description = IntentDescription("Set the AC and DC charge limits for your vehicle")
     static let openAppWhenRun: Bool = false
+    // A limit below the current charge stops charging, like Stop Charging.
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(
         title: "Vehicle",
@@ -986,6 +999,8 @@ struct SetChargingScheduleIntent: AppIntent {
         "Set when your vehicle's off-peak charging starts and stops. The rest of its charging schedule stays as it is."
     )
     static let openAppWhenRun: Bool = false
+    // Decides when the car charges, so it is gated like Start/Stop Charging.
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Vehicle", description: "The vehicle whose off-peak hours to change")
     var vehicle: VehicleEntity
