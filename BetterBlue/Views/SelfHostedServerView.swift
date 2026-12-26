@@ -613,6 +613,7 @@ struct SelfHostedServerView: View {
 
     private func attachExistingServer(_ serverURL: String) async {
         isBusy = true
+        pendingAccountMove = nil
         errorMessage = nil
         statusMessage = nil
         // Ask about an account move only after every step above has finished and isBusy is clear.
@@ -645,6 +646,7 @@ struct SelfHostedServerView: View {
 
     private func pairDevice() async {
         isBusy = true
+        pendingAccountMove = nil
         errorMessage = nil
         statusMessage = nil
         // Ask about an account move only after every step above has finished and isBusy is clear.
@@ -708,6 +710,7 @@ struct SelfHostedServerView: View {
 
     private func syncNow(serverURL: String) async {
         isBusy = true
+        pendingAccountMove = nil
         errorMessage = nil
         statusMessage = nil
         // Ask about an account move only after every step above has finished and isBusy is clear.
