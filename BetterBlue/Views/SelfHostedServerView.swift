@@ -62,6 +62,29 @@ struct SelfHostedServerView: View {
     @State private var showingUnpairConfirmation = false
     @State private var mfaState = MFAFlowState()
 
+    /// Server URL that came from a `betterblue://pair` link (opened or pasted). Nothing is
+    /// sent to it until the user confirms its host in `showingLinkServerConfirmation`.
+    @State private var unconfirmedLinkServerURL: String?
+    @State private var pendingLinkAction: LinkPairingAction?
+    @State private var showingLinkServerConfirmation = false
+
+    /// Existing local accounts the server's account list matched but that are direct or
+    /// bound elsewhere. They move (and upload their credentials) only after the user confirms.
+    @State private var pendingAccountMove: PendingAccountMove?
+    @State private var showingAccountMoveConfirmation = false
+
+    private enum LinkPairingAction {
+        case testConnection
+        case pairDevice
+    }
+
+    private struct PendingAccountMove {
+        let serverURL: String
+        let accounts: [BBAccount]
+        let serverAccounts: [SelfHostedAccountSummary]
+        let importedCount: Int
+    }
+
     /// Account-scoped initializer (from `AccountInfoView` or `MainView` banner).
     init(
         account: BBAccount? = nil,
@@ -85,6 +108,9 @@ struct SelfHostedServerView: View {
         _activeServerURL = State(initialValue: pairedURL)
         _serverURLInput = State(initialValue: resolvedPrefill)
         _pairingTokenInput = State(initialValue: prefillToken ?? "")
+        _unconfirmedLinkServerURL = State(
+            initialValue: prefillURL.flatMap { $0.isEmpty ? nil : SelfHostedConfig.normalizeURL($0) }
+        )
     }
 
     /// Add-Account initializer (from `AddAccountView`).
@@ -155,6 +181,40 @@ struct SelfHostedServerView: View {
         } message: {
             Text(
                 "Revokes this device's access token on the server and switches accounts using this server back to direct automaker connections."
+            )
+        }
+        .confirmationDialog(
+            "Connect to \(SelfHostedConfig.displayHost(for: serverURLInput))?",
+            isPresented: $showingLinkServerConfirmation,
+            titleVisibility: .visible,
+            presenting: pendingLinkAction
+        ) { action in
+            Button("Connect to \(SelfHostedConfig.displayHost(for: serverURLInput))") {
+                unconfirmedLinkServerURL = nil
+                performLinkAction(action)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text(
+                "This pairing link points to \(SelfHostedConfig.displayHost(for: serverURLInput)). Only continue if you run this server or trust whoever does."
+            )
+        }
+        .confirmationDialog(
+            "Move Accounts to \(SelfHostedConfig.displayHost(for: pendingAccountMove?.serverURL ?? ""))?",
+            isPresented: $showingAccountMoveConfirmation,
+            titleVisibility: .visible,
+            presenting: pendingAccountMove
+        ) { move in
+            Button("Move to \(SelfHostedConfig.displayHost(for: move.serverURL))") {
+                Task { await confirmAccountMove(move) }
+            }
+            Button("Keep Current Connection", role: .cancel) {
+                // Accounts imported in the same pass still count for the Add Account sheet.
+                if move.importedCount > 0, account == nil { onImportedServerAccounts?() }
+            }
+        } message: { move in
+            Text(
+                "BetterBlue will send the automaker password and PIN for \(move.accounts.map(\.username).joined(separator: ", ")) to \(SelfHostedConfig.displayHost(for: move.serverURL))\(move.serverURL.lowercased().hasPrefix("http://") ? " over an unencrypted http:// connection" : ""), and that server will control these vehicles. Only continue if you run this server or trust whoever does."
             )
         }
     }
@@ -271,7 +331,7 @@ struct SelfHostedServerView: View {
             }
 
             Button {
-                Task { await testConnection() }
+                performConfirmingLinkServer(.testConnection)
             } label: {
                 HStack {
                     Text("Test Connection")
@@ -284,7 +344,7 @@ struct SelfHostedServerView: View {
             .disabled(isBusy || serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             Button {
-                Task { await pairDevice() }
+                performConfirmingLinkServer(.pairDevice)
             } label: {
                 Text("Pair & Connect")
                     .font(.body.weight(.semibold))
@@ -506,12 +566,34 @@ struct SelfHostedServerView: View {
            let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             if let server = components.queryItems?.first(where: { $0.name == "url" })?.value {
                 serverURLInput = server
+                unconfirmedLinkServerURL = SelfHostedConfig.normalizeURL(server)
             }
             if let token = components.queryItems?.first(where: { $0.name == "token" })?.value {
                 pairingTokenInput = token
             }
         } else {
             pairingTokenInput = trimmed
+        }
+    }
+
+    /// Runs `action`, first asking the user to confirm the host if the server URL
+    /// still is the one a pairing link supplied.
+    private func performConfirmingLinkServer(_ action: LinkPairingAction) {
+        if let unconfirmedLinkServerURL,
+           unconfirmedLinkServerURL == SelfHostedConfig.normalizeURL(serverURLInput) {
+            pendingLinkAction = action
+            showingLinkServerConfirmation = true
+        } else {
+            performLinkAction(action)
+        }
+    }
+
+    private func performLinkAction(_ action: LinkPairingAction) {
+        switch action {
+        case .testConnection:
+            Task { await testConnection() }
+        case .pairDevice:
+            Task { await pairDevice() }
         }
     }
 
@@ -531,20 +613,19 @@ struct SelfHostedServerView: View {
 
     private func attachExistingServer(_ serverURL: String) async {
         isBusy = true
+        pendingAccountMove = nil
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        // Ask about an account move only after every step above has finished and isBusy is clear.
+        defer {
+            isBusy = false
+            showingAccountMoveConfirmation = pendingAccountMove != nil
+        }
 
         let normalized = SelfHostedConfig.normalizeURL(serverURL)
         activeServerURL = normalized
         serverURLInput = normalized
         selectedServerURLBinding?.wrappedValue = normalized
-
-        if let account {
-            account.selfHostedServerURL = normalized
-            account.invalidateCachedClient()
-            try? modelContext.save()
-        }
 
         do {
             let serverAccounts = try await SelfHostedClient.listAccounts(serverURL: normalized)
@@ -553,7 +634,7 @@ struct SelfHostedServerView: View {
             await SelfHostedClient.syncCachedWidgetToken(to: normalized, platform: "ios")
             NotificationCenter.default.post(name: .selfHostedConfigChanged, object: nil)
             await refreshConnectedState(serverURL: normalized)
-            if imported > 0, account == nil, let onImportedServerAccounts {
+            if imported > 0, account == nil, pendingAccountMove == nil, let onImportedServerAccounts {
                 onImportedServerAccounts()
                 return
             }
@@ -565,9 +646,14 @@ struct SelfHostedServerView: View {
 
     private func pairDevice() async {
         isBusy = true
+        pendingAccountMove = nil
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        // Ask about an account move only after every step above has finished and isBusy is clear.
+        defer {
+            isBusy = false
+            showingAccountMoveConfirmation = pendingAccountMove != nil
+        }
 
         do {
             let deviceName = UIDevice.current.name
@@ -583,12 +669,6 @@ struct SelfHostedServerView: View {
             activeServerURL = normalized
             selectedServerURLBinding?.wrappedValue = normalized
 
-            if let account {
-                account.selfHostedServerURL = normalized
-                account.invalidateCachedClient()
-                try? modelContext.save()
-            }
-
             let importedCount = try await syncAccountsWithServer(
                 serverURL: normalized,
                 serverAccounts: response.accounts
@@ -601,7 +681,7 @@ struct SelfHostedServerView: View {
 
             await refreshConnectedState(serverURL: normalized)
 
-            if importedCount > 0, account == nil, let onImportedServerAccounts {
+            if importedCount > 0, account == nil, pendingAccountMove == nil, let onImportedServerAccounts {
                 onImportedServerAccounts()
                 return
             }
@@ -630,9 +710,14 @@ struct SelfHostedServerView: View {
 
     private func syncNow(serverURL: String) async {
         isBusy = true
+        pendingAccountMove = nil
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        // Ask about an account move only after every step above has finished and isBusy is clear.
+        defer {
+            isBusy = false
+            showingAccountMoveConfirmation = pendingAccountMove != nil
+        }
 
         do {
             let serverAccounts = try await SelfHostedClient.listAccounts(serverURL: serverURL)
@@ -646,23 +731,27 @@ struct SelfHostedServerView: View {
 
     /// Synchronizes accounts between this device and `serverURL`:
     /// 1. Pulls any server-side accounts not yet present locally (linking `selfHostedServerURL`).
-    /// 2. If editing a specific `account`, uploads that account to the server if missing
-    ///    and triggers login + vehicle fetch (handling MFA passthrough if needed).
+    ///    Existing accounts that are direct or bound to another server (including `account`)
+    ///    are never moved here; they are offered in `pendingAccountMove` for the user to confirm.
+    /// 2. If editing a specific `account` bound to this server, uploads that account to the
+    ///    server if missing and triggers login + vehicle fetch (handling MFA passthrough if needed).
     @discardableResult
     private func syncAccountsWithServer(
         serverURL: String,
         serverAccounts: [SelfHostedAccountSummary]
     ) async throws -> Int {
         var importedCount = 0
+        var accountsToMove: [BBAccount] = []
 
         // 1. Pull accounts already on this server that aren't local yet
         for remote in serverAccounts {
             let remoteKey = BBAccount.loginKey(brand: remote.brand, region: remote.region, username: remote.username)
             if let existing = accounts.first(where: { $0.id == remote.id || $0.loginKey == remoteKey }) {
-                if existing.normalizedSelfHostedServerURL != serverURL {
-                    existing.selfHostedServerURL = serverURL
+                if existing.normalizedSelfHostedServerURL == serverURL {
+                    existing.invalidateCachedClient()
+                } else if existing.brandEnum != .fake, !accountsToMove.contains(where: { $0.id == existing.id }) {
+                    accountsToMove.append(existing)
                 }
-                existing.invalidateCachedClient()
             } else {
                 let local = BBAccount(
                     username: remote.username,
@@ -678,10 +767,20 @@ struct SelfHostedServerView: View {
                 importedCount += 1
             }
         }
+        if let account, account.brandEnum != .fake, account.normalizedSelfHostedServerURL != serverURL,
+           !accountsToMove.contains(where: { $0.id == account.id }) {
+            accountsToMove.append(account)
+        }
         try? modelContext.save()
+        pendingAccountMove = accountsToMove.isEmpty ? nil : PendingAccountMove(
+            serverURL: serverURL,
+            accounts: accountsToMove,
+            serverAccounts: serverAccounts,
+            importedCount: importedCount
+        )
 
         // 2. Push the scoped account (when editing one) if it isn't on the server yet
-        if let account, account.brandEnum != .fake {
+        if let account, account.brandEnum != .fake, account.normalizedSelfHostedServerURL == serverURL {
             let existsOnServer = serverAccounts.contains {
                 $0.id == account.id
                     || BBAccount.loginKey(brand: $0.brand, region: $0.region, username: $0.username) == account.loginKey
@@ -721,6 +820,35 @@ struct SelfHostedServerView: View {
             }
         }
         return importedCount
+    }
+
+    /// Moves the accounts the user confirmed to `move.serverURL`, then syncs again so they
+    /// upload (if missing on the server), log in and load vehicles through it.
+    private func confirmAccountMove(_ move: PendingAccountMove) async {
+        isBusy = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isBusy = false }
+
+        for moved in move.accounts {
+            moved.selfHostedServerURL = move.serverURL
+            moved.invalidateCachedClient()
+        }
+        try? modelContext.save()
+
+        do {
+            _ = try await syncAccountsWithServer(serverURL: move.serverURL, serverAccounts: move.serverAccounts)
+            await LiveActivityManager.shared.handleSelfHostedModeChanged(serverURL: move.serverURL)
+            NotificationCenter.default.post(name: .selfHostedConfigChanged, object: nil)
+            await refreshConnectedState(serverURL: move.serverURL)
+            if account == nil, let onImportedServerAccounts {
+                onImportedServerAccounts()
+                return
+            }
+            statusMessage = "Moved \(move.accounts.count) account(s) to \(SelfHostedConfig.displayHost(for: move.serverURL))."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func generateInvite(serverURL: String) async {
