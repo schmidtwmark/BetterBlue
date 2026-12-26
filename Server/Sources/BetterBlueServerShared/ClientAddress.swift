@@ -111,7 +111,7 @@ public struct ClientAddressMiddleware: RouterMiddleware {
            request.headers[HTTPField.Name("X-Forwarded-For")!] != nil,
            proxyWarning.claim() {
             context.logger.warning(
-                "Received X-Forwarded-For with TRUSTED_PROXY_HOPS=0: the service appears to be behind a reverse proxy, so all clients share one rate-limit bucket (the proxy's address) until TRUSTED_PROXY_HOPS is set."
+                "Received X-Forwarded-For from \(context.remoteAddress?.ipAddress ?? "unknown") with TRUSTED_PROXY_HOPS=0. If that address is your reverse proxy, all clients share one rate-limit bucket until TRUSTED_PROXY_HOPS is set. If clients reach this service directly, ignore this: setting TRUSTED_PROXY_HOPS without a proxy lets clients choose their own rate-limit address."
             )
         }
         context.clientAddress = ClientAddress.resolve(
