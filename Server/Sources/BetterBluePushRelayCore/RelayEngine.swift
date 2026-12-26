@@ -67,8 +67,9 @@ public actor RelayEngine {
 
     public static func resolveIntervalMinutes(activityType: String, requested: Double?) -> Int {
         if activityType == "debug" { return debugIntervalMinutes }
-        guard let requested, requested.isFinite else { return defaultChargingIntervalMinutes }
-        let rounded = Int(requested.rounded())
+        guard let requested, let rounded: Int = PushValidation.integer(requested) else {
+            return defaultChargingIntervalMinutes
+        }
         return min(maxChargingIntervalMinutes, max(minChargingIntervalMinutes, rounded))
     }
 
@@ -114,10 +115,16 @@ public actor RelayEngine {
             ))
         }
 
+        let startAtMs: Int64? = req.startAt.flatMap { PushValidation.integer($0, rounding: .down) }
+        let requestedIntervalMinutes: Int? = req.intervalMinutes.flatMap { PushValidation.integer($0) }
+        guard req.startAt == nil || startAtMs != nil,
+              req.intervalMinutes == nil || requestedIntervalMinutes != nil else {
+            return .badRequest(ErrorResponse(error: "startAt and intervalMinutes must be finite numbers in range"))
+        }
+
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())
         let delayedStartMs: Int64
-        if let startAt = req.startAt, startAt.isFinite {
-            let candidate = Int64(startAt.rounded(.down))
+        if let candidate = startAtMs {
             if candidate > nowMs && (candidate - nowMs) <= Self.maxStartDelayMs {
                 delayedStartMs = candidate
             } else {
@@ -267,6 +274,12 @@ public actor RelayEngine {
                 return .badRequest(ErrorResponse(error: "event 'start' requires an attributes object"))
             }
         }
+        let staleSec: Int? = req.staleDate.flatMap { PushValidation.integer($0, rounding: .towardZero) }
+        let dismissalEpoch: Int? = req.dismissalDate.flatMap { PushValidation.integer($0, rounding: .towardZero) }
+        guard req.staleDate == nil || staleSec != nil,
+              req.dismissalDate == nil || dismissalEpoch != nil else {
+            return .badRequest(ErrorResponse(error: "staleDate and dismissalDate must be finite epoch seconds"))
+        }
         guard apns.isConfigured else {
             return .internalError(ErrorResponse(error: "APNs not configured"))
         }
@@ -278,8 +291,7 @@ public actor RelayEngine {
         }
 
         let nowSec = Int(now.timeIntervalSince1970)
-        let staleEpoch: Int? = if let s = req.staleDate, s.isFinite, Int(s) > nowSec { Int(s) } else { nil }
-        let dismissalEpoch: Int? = if let d = req.dismissalDate, d.isFinite { Int(d) } else { nil }
+        let staleEpoch: Int? = if let staleSec, staleSec > nowSec { staleSec } else { nil }
         let expirySec = nowSec + 5 * 60
 
         let resolvedPriority: Int = (event == .update && req.priority == 5) ? 5 : 10

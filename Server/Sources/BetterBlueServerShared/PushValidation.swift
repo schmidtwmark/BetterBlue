@@ -38,6 +38,16 @@ public enum PushValidation {
         guard let identifier, !identifier.isEmpty, identifier.count <= 64 else { return false }
         return TimeZone(identifier: identifier) != nil
     }
+
+    /// Rounds an untrusted JSON number and converts it to `T`, or returns `nil`
+    /// when it is NaN, infinite, or outside `T`'s range. Use this instead of
+    /// `T(value)`, which stops the process on such values.
+    public static func integer<T: BinaryInteger>(
+        _ value: Double,
+        rounding rule: FloatingPointRoundingRule = .toNearestOrAwayFromZero
+    ) -> T? {
+        T(exactly: value.rounded(rule))
+    }
 }
 
 /// Sliding-window in-memory rate limiter for protecting public relay and

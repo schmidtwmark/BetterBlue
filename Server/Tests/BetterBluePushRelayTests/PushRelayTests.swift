@@ -318,6 +318,94 @@ struct PushRelayTests {
         #expect(!remainingAfterUnreg.contains(where: { $0.pushToken == validTokenA }))
     }
 
+    @Test("Out-of-range or non-finite numeric fields are rejected with 400 instead of trapping")
+    func nonRepresentableNumbersAreRejected() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "production")
+        let engine = RelayEngine(store: store, apns: apns, config: config)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let badValues: [Double] = [1e300, -1e300, .nan, .infinity, -.infinity]
+        let contentState: JSONValue = .object(["encryptedPayload": .string("x")])
+
+        for bad in badValues {
+            let startAt = await engine.registerWakeup(
+                WakeupRegisterRequest(pushToken: validTokenA, startAt: bad),
+                now: now
+            )
+            guard case .badRequest = startAt else { Issue.record("startAt=\(bad) not rejected"); continue }
+
+            let interval = await engine.registerWakeup(
+                WakeupRegisterRequest(pushToken: validTokenA, intervalMinutes: bad),
+                now: now
+            )
+            guard case .badRequest = interval else { Issue.record("intervalMinutes=\(bad) not rejected"); continue }
+
+            let stale = await engine.pushLiveActivity(
+                LiveActivityPushRequest(pushToken: validTokenA, event: .update, contentState: contentState, staleDate: bad),
+                clientIP: "1.2.3.4",
+                now: now
+            )
+            guard case .badRequest = stale else { Issue.record("staleDate=\(bad) not rejected"); continue }
+
+            let dismissal = await engine.pushLiveActivity(
+                LiveActivityPushRequest(pushToken: validTokenA, event: .end, contentState: contentState, dismissalDate: bad),
+                clientIP: "1.2.3.4",
+                now: now
+            )
+            guard case .badRequest = dismissal else { Issue.record("dismissalDate=\(bad) not rejected"); continue }
+
+            let legacyStale = await engine.startLiveActivity(
+                LiveActivityStartRequest(
+                    pushToStartToken: validTokenA,
+                    attributes: .object([:]),
+                    contentState: contentState,
+                    staleDate: bad
+                ),
+                clientIP: "1.2.3.4",
+                now: now
+            )
+            guard case .badRequest = legacyStale else { Issue.record("legacy staleDate=\(bad) not rejected"); continue }
+
+            // The public helper must not trap either; it falls back to the default.
+            #expect(RelayEngine.resolveIntervalMinutes(activityType: "charging", requested: bad)
+                == RelayEngine.defaultChargingIntervalMinutes)
+        }
+        #expect(try await store.listWakeups().isEmpty)
+        #expect(await apns.liveStartCalls.isEmpty)
+        #expect(await apns.liveUpdateCalls.isEmpty)
+
+        // Same payloads over HTTP: every one is a 4xx and the relay keeps serving.
+        let app = Application(router: RelayRouter.build(engine: engine, config: config))
+        let token = validTokenB
+        let payloads: [(String, String)] = ["1e300", "-1e300", "NaN", "Infinity"].flatMap { num in
+            [
+                ("/wakeup", #"{"pushToken":"\#(token)","startAt":\#(num)}"#),
+                ("/wakeup", #"{"pushToken":"\#(token)","intervalMinutes":\#(num)}"#),
+                ("/liveactivity/push",
+                 #"{"pushToken":"\#(token)","event":"update","contentState":{},"staleDate":\#(num)}"#),
+                ("/liveactivity/push",
+                 #"{"pushToken":"\#(token)","event":"end","contentState":{},"dismissalDate":\#(num)}"#),
+                ("/liveactivity/start",
+                 #"{"pushToStartToken":"\#(token)","attributes":{},"contentState":{},"staleDate":\#(num)}"#)
+            ]
+        }
+        try await app.test(.router) { client in
+            for (uri, body) in payloads {
+                try await client.execute(uri: uri, method: .post, body: ByteBuffer(string: body)) { res in
+                    #expect(res.status == .badRequest, "\(uri) \(body)")
+                }
+            }
+            try await client.execute(
+                uri: "/wakeup",
+                method: .post,
+                body: ByteBuffer(string: #"{"pushToken":"\#(token)","intervalMinutes":15}"#)
+            ) { res in
+                #expect(res.status == .ok)
+            }
+        }
+    }
+
     @Test("Nightly registration preserves ackedNight on re-sync and fires on schedule")
     func nightlySchedulingAndAck() async throws {
         let store = try SQLiteRelayStore(path: ":memory:")
