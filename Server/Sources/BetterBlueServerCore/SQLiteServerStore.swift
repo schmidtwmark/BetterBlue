@@ -274,9 +274,35 @@ public actor SQLiteServerStore {
         try stepDone(stmt)
         let revoked = sqlite3_changes(db) > 0
         if revoked {
+            // Best-effort cleanup: the Live Activity, push-to-start and widget list queries
+            // and `consumeInvite` filter on `revoked_at` whether or not this succeeds.
             try? deleteWidgetTokens(forDeviceId: id)
+            try? deleteLiveActivityState(forDeviceId: id)
         }
         return revoked
+    }
+
+    /// Drops the Live Activity tokens of a revoked device so nothing is pushed to it again.
+    private func deleteLiveActivityState(forDeviceId deviceId: UUID) throws {
+        // Delayed jobs carry no device id; detach the ones that target this device's
+        // registered Live Activity tokens before those registrations are deleted.
+        let detachJobs = try prepare("""
+            UPDATE delayed_jobs SET live_activity_push_token = NULL
+            WHERE status IN ('pending', 'executing')
+              AND live_activity_push_token IN (
+                  SELECT push_token FROM live_activity_registrations WHERE device_id = ?
+              );
+            """)
+        defer { sqlite3_finalize(detachJobs) }
+        bindText(detachJobs, 1, deviceId.uuidString)
+        try stepDone(detachJobs)
+
+        let deleteRegistrations = try prepare("DELETE FROM live_activity_registrations WHERE device_id = ?;")
+        defer { sqlite3_finalize(deleteRegistrations) }
+        bindText(deleteRegistrations, 1, deviceId.uuidString)
+        try stepDone(deleteRegistrations)
+
+        try clearDevicePushToStartToken(deviceId: deviceId)
     }
 
     public func setDevicePushToStartToken(deviceId: UUID, token: String) throws {
@@ -323,12 +349,14 @@ public actor SQLiteServerStore {
         try stepDone(stmt)
     }
 
-    /// Atomically consumes a valid, unexpired, unconsumed invite token.
+    /// Atomically consumes a valid, unexpired, unconsumed invite token whose
+    /// creating device has not been revoked.
     public func consumeInvite(tokenHash: String, now: Date = Date()) throws -> Bool {
         let stmt = try prepare("""
             UPDATE invites
             SET consumed_at = ?
-            WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?;
+            WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+              AND created_by_device_id IN (SELECT id FROM devices WHERE revoked_at IS NULL);
             """)
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970)
@@ -609,17 +637,21 @@ public actor SQLiteServerStore {
         let sql: String
         if vin != nil {
             sql = """
-                SELECT push_token, device_id, vin, account_id, activity_type,
-                       vehicle_name, charging_color_name, climate_preset_name, climate_preset_icon,
-                       started_at, last_pushed_at, last_polled_at, wakeup_count
-                FROM live_activity_registrations WHERE vin = ?;
+                SELECT r.push_token, r.device_id, r.vin, r.account_id, r.activity_type,
+                       r.vehicle_name, r.charging_color_name, r.climate_preset_name, r.climate_preset_icon,
+                       r.started_at, r.last_pushed_at, r.last_polled_at, r.wakeup_count
+                FROM live_activity_registrations r
+                INNER JOIN devices d ON d.id = r.device_id
+                WHERE d.revoked_at IS NULL AND r.vin = ?;
                 """
         } else {
             sql = """
-                SELECT push_token, device_id, vin, account_id, activity_type,
-                       vehicle_name, charging_color_name, climate_preset_name, climate_preset_icon,
-                       started_at, last_pushed_at, last_polled_at, wakeup_count
-                FROM live_activity_registrations;
+                SELECT r.push_token, r.device_id, r.vin, r.account_id, r.activity_type,
+                       r.vehicle_name, r.charging_color_name, r.climate_preset_name, r.climate_preset_icon,
+                       r.started_at, r.last_pushed_at, r.last_polled_at, r.wakeup_count
+                FROM live_activity_registrations r
+                INNER JOIN devices d ON d.id = r.device_id
+                WHERE d.revoked_at IS NULL;
                 """
         }
         let stmt = try prepare(sql)
