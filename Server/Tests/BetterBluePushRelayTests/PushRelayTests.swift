@@ -479,4 +479,129 @@ struct PushRelayTests {
         #expect(calls[1] == .init(token: validTokenB, isWatchOS: true))
         #expect(calls[2] == .init(token: validTokenC, isWatchOS: false))
     }
+
+    @Test("Telemetry tracks unique clients, Direct vs. Self-Hosted split, request types, and admin dashboard auth")
+    func monitoringTelemetryAndDashboard() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "production", adminToken: "dash-secret")
+        let engine = RelayEngine(store: store, apns: apns, config: config)
+        let router = RelayRouter.build(engine: engine, config: config)
+        let app = Application(router: router)
+
+        let t0 = Date(timeIntervalSince1970: 1_798_000_000)
+        let directToken1 = String(repeating: "1", count: 64)
+        let directToken2 = String(repeating: "2", count: 64)
+        let laToken1 = String(repeating: "3", count: 64)
+        let laToken2 = String(repeating: "4", count: 64)
+        let widgetToken1 = String(repeating: "5", count: 64)
+        let badWidgetToken = String(repeating: "6", count: 64)
+
+        await apns.setResult(.failed(status: 410, reason: "Unregistered", isInvalidToken: true), for: badWidgetToken)
+
+        // Direct traffic: 2 unique devices (registering wakeup, nightly, and direct push-to-start)
+        _ = await engine.registerWakeup(
+            WakeupRegisterRequest(pushToken: directToken1, activityType: "charging", intervalMinutes: 5),
+            now: t0
+        )
+        _ = await engine.registerNightly(
+            NightlyRegisterRequest(pushToken: directToken1, time: "23:05", timeZone: "America/Chicago"),
+            now: t0
+        )
+        _ = await engine.registerWakeup(
+            WakeupRegisterRequest(pushToken: directToken2, activityType: "charging", intervalMinutes: 10),
+            now: t0
+        )
+        _ = await engine.startLiveActivity(
+            LiveActivityStartRequest(
+                pushToStartToken: directToken2,
+                attributes: .object(["vin": .string("")]),
+                contentState: .object(["activityType": .string("charging")])
+            ),
+            clientIP: "198.51.100.10",
+            now: t0
+        )
+
+        // Self-hosted traffic: server #1 sends 2 different LA tokens + 2 widget tokens (1 invalid) -> still 1 unique self-hosted client
+        _ = await engine.pushLiveActivity(
+            LiveActivityPushRequest(
+                pushToken: laToken1,
+                event: .update,
+                contentState: .object(["encryptedPayload": .string("cipher1")]),
+                priority: 5
+            ),
+            clientIP: "203.0.113.10",
+            now: t0
+        )
+        _ = await engine.pushLiveActivity(
+            LiveActivityPushRequest(
+                pushToken: laToken2,
+                event: .end,
+                contentState: .object(["encryptedPayload": .string("cipher2")]),
+                priority: 10
+            ),
+            clientIP: "203.0.113.10",
+            now: t0
+        )
+        _ = await engine.pushWidgetUpdate(
+            WidgetPushRequest(pushToken: widgetToken1, platform: "ios"),
+            clientIP: "203.0.113.10",
+            now: t0
+        )
+        _ = await engine.pushWidgetUpdate(
+            WidgetPushRequest(pushToken: badWidgetToken, platform: "watchos"),
+            clientIP: "203.0.113.10",
+            now: t0
+        )
+
+        // Self-hosted server #2
+        _ = await engine.pushWidgetUpdate(
+            WidgetPushRequest(pushToken: widgetToken1, platform: "ios"),
+            clientIP: "203.0.113.20",
+            now: t0
+        )
+
+        let metrics24h = try await engine.metrics(range: .hours24, now: t0)
+        #expect(metrics24h.series.count == 24)
+        #expect(metrics24h.summary.totalRequests == 9)
+        #expect(metrics24h.summary.directRequests == 4)
+        #expect(metrics24h.summary.selfHostedRequests == 5)
+        #expect(metrics24h.summary.uniqueClientsDirect == 2)
+        #expect(metrics24h.summary.uniqueClientsSelfHosted == 2)
+        #expect(metrics24h.summary.uniqueClientsTotal == 4)
+        #expect(metrics24h.summary.okCount == 8)
+        #expect(metrics24h.summary.invalidTokenCount == 1)
+        #expect(metrics24h.live.activeWakeups == 2)
+        #expect(metrics24h.live.nightlyRegistrations == 1)
+
+        let metrics7d = try await engine.metrics(range: .days7, now: t0)
+        #expect(metrics7d.series.count == 28)
+
+        let metrics30d = try await engine.metrics(range: .days30, now: t0)
+        #expect(metrics30d.series.count == 30)
+
+        // Verify HTTP routes: /admin serves HTML, /admin/metrics enforces Bearer auth
+        try await app.test(.router) { client in
+            try await client.execute(uri: "/admin", method: .get) { res in
+                #expect(res.status == .ok)
+                let html = String(decoding: Data(res.body.readableBytesView), as: UTF8.self)
+                #expect(html.contains("BetterBlue Push Relay"))
+                #expect(html.contains("clientsChart"))
+            }
+            try await client.execute(uri: "/admin/metrics?range=24h", method: .get) { res in
+                #expect(res.status == .unauthorized)
+            }
+            try await client.execute(
+                uri: "/admin/metrics?range=7d",
+                method: .get,
+                headers: [.authorization: "Bearer dash-secret"]
+            ) { res in
+                #expect(res.status == .ok)
+                let decoded = try JSONDecoder().decode(RelayMetricsResponse.self, from: Data(res.body.readableBytesView))
+                #expect(decoded.range == "7d")
+                #expect(decoded.environment == "production")
+                #expect(decoded.live.activeWakeups == 2)
+            }
+        }
+    }
 }

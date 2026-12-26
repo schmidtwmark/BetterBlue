@@ -1,4 +1,5 @@
 import BetterBlueServerShared
+import Crypto
 import Foundation
 import Logging
 
@@ -46,6 +47,10 @@ public actor RelayEngine {
     private var totalLiveActivityPushesRelayed = 0
     private var totalInvalidTokensRemoved = 0
     private var totalExpiredRemoved = 0
+
+    private var cachedTelemetrySalt: String?
+    private var lastTelemetryPruneSec: Int64 = 0
+    private static let telemetryRetentionSeconds: Int64 = 95 * 24 * 3600
 
     public init(
         store: any RelayStore,
@@ -99,6 +104,217 @@ public actor RelayEngine {
         )
     }
 
+    public func metrics(range: TelemetryRange, now: Date = Date()) async throws -> RelayMetricsResponse {
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let bucketSec = range.bucketSeconds
+        let currentDisplayBucket = (nowSec / bucketSec) * bucketSec
+        let bucketCount = max(1, Int(range.windowSeconds / bucketSec))
+        let startBucket = currentDisplayBucket - Int64(bucketCount - 1) * bucketSec
+        let last24hCutoff = ((nowSec - 24 * 3600) / 3600) * 3600
+        let querySinceSec = min(startBucket, last24hCutoff)
+
+        let wakeups = try await store.listWakeups()
+        let nightlies = try await store.listNightlies()
+        let bucketRows = try await store.queryTelemetryBuckets(sinceSec: querySinceSec)
+        let clientRows = try await store.queryTelemetryClients(sinceSec: querySinceSec)
+
+        struct BucketAcc {
+            var directRequests = 0
+            var selfHostedRequests = 0
+            var directClients: Set<String> = []
+            var selfHostedClients: Set<String> = []
+            var byType: [String: Int] = [:]
+            var byOutcome: [String: Int] = [:]
+        }
+        var displayBuckets: [Int64: BucketAcc] = [:]
+        var orderedTimestamps: [Int64] = []
+        orderedTimestamps.reserveCapacity(bucketCount)
+        for i in 0..<bucketCount {
+            let ts = startBucket + Int64(i) * bucketSec
+            orderedTimestamps.append(ts)
+            displayBuckets[ts] = BucketAcc()
+        }
+
+        struct TypeAcc {
+            var mode: TelemetryMode
+            var total = 0
+            var ok = 0
+            var invalidToken = 0
+            var rateLimited = 0
+            var error = 0
+        }
+        var typeBreakdown: [TelemetryRequestType: TypeAcc] = [:]
+
+        var totalRequests = 0
+        var directRequests = 0
+        var selfHostedRequests = 0
+        var okCount = 0
+        var invalidTokenCount = 0
+        var rateLimitedCount = 0
+        var errorCount = 0
+
+        for row in bucketRows where row.bucketStartSec >= startBucket {
+            let alignedTs = (row.bucketStartSec / bucketSec) * bucketSec
+            guard displayBuckets[alignedTs] != nil else { continue }
+
+            totalRequests += row.count
+            switch row.mode {
+            case .direct:
+                directRequests += row.count
+                displayBuckets[alignedTs]?.directRequests += row.count
+            case .selfHosted:
+                selfHostedRequests += row.count
+                displayBuckets[alignedTs]?.selfHostedRequests += row.count
+            }
+
+            displayBuckets[alignedTs]?.byType[row.requestType.rawValue, default: 0] += row.count
+            displayBuckets[alignedTs]?.byOutcome[row.outcome.rawValue, default: 0] += row.count
+
+            var acc = typeBreakdown[row.requestType] ?? TypeAcc(mode: row.mode)
+            acc.total += row.count
+            switch row.outcome {
+            case .ok:
+                okCount += row.count
+                acc.ok += row.count
+            case .invalidToken:
+                invalidTokenCount += row.count
+                acc.invalidToken += row.count
+            case .rateLimited:
+                rateLimitedCount += row.count
+                acc.rateLimited += row.count
+            case .error:
+                errorCount += row.count
+                acc.error += row.count
+            }
+            typeBreakdown[row.requestType] = acc
+        }
+
+        var rangeDirectClients: Set<String> = []
+        var rangeSelfHostedClients: Set<String> = []
+        var last24hDirectClients: Set<String> = []
+        var last24hSelfHostedClients: Set<String> = []
+
+        for row in clientRows {
+            if row.bucketStartSec >= last24hCutoff {
+                switch row.mode {
+                case .direct: last24hDirectClients.insert(row.clientHash)
+                case .selfHosted: last24hSelfHostedClients.insert(row.clientHash)
+                }
+            }
+            if row.bucketStartSec >= startBucket {
+                let alignedTs = (row.bucketStartSec / bucketSec) * bucketSec
+                switch row.mode {
+                case .direct:
+                    rangeDirectClients.insert(row.clientHash)
+                    displayBuckets[alignedTs]?.directClients.insert(row.clientHash)
+                case .selfHosted:
+                    rangeSelfHostedClients.insert(row.clientHash)
+                    displayBuckets[alignedTs]?.selfHostedClients.insert(row.clientHash)
+                }
+            }
+        }
+
+        let series: [RelayMetricsSeriesPoint] = orderedTimestamps.map { ts in
+            let acc = displayBuckets[ts] ?? BucketAcc()
+            let uniqueTotal = acc.directClients.union(acc.selfHostedClients).count
+            return RelayMetricsSeriesPoint(
+                timestamp: ts,
+                directRequests: acc.directRequests,
+                selfHostedRequests: acc.selfHostedRequests,
+                uniqueTotal: uniqueTotal,
+                uniqueDirect: acc.directClients.count,
+                uniqueSelfHosted: acc.selfHostedClients.count,
+                byType: acc.byType,
+                byOutcome: acc.byOutcome
+            )
+        }
+
+        let breakdown: [RelayMetricsTypeBreakdown] = typeBreakdown
+            .map { reqType, acc in
+                RelayMetricsTypeBreakdown(
+                    requestType: reqType.rawValue,
+                    label: reqType.displayLabel,
+                    mode: acc.mode.rawValue,
+                    total: acc.total,
+                    ok: acc.ok,
+                    invalidToken: acc.invalidToken,
+                    rateLimited: acc.rateLimited,
+                    error: acc.error
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.total != rhs.total { return lhs.total > rhs.total }
+                return lhs.requestType < rhs.requestType
+            }
+
+        let unique24h = last24hDirectClients.union(last24hSelfHostedClients).count
+        let uniqueRange = rangeDirectClients.union(rangeSelfHostedClients).count
+
+        return RelayMetricsResponse(
+            environment: config.apnsEnvironment,
+            apnsConfigured: apns.isConfigured,
+            uptimeSeconds: max(0, Int(now.timeIntervalSince(startedAt))),
+            range: range.rawValue,
+            bucketSeconds: bucketSec,
+            generatedAt: nowSec,
+            live: RelayMetricsLive(
+                activeWakeups: wakeups.count,
+                nightlyRegistrations: nightlies.count,
+                uniqueClients24h: unique24h,
+                directClients24h: last24hDirectClients.count,
+                selfHostedClients24h: last24hSelfHostedClients.count
+            ),
+            summary: RelayMetricsSummary(
+                totalRequests: totalRequests,
+                directRequests: directRequests,
+                selfHostedRequests: selfHostedRequests,
+                uniqueClientsTotal: uniqueRange,
+                uniqueClientsDirect: rangeDirectClients.count,
+                uniqueClientsSelfHosted: rangeSelfHostedClients.count,
+                okCount: okCount,
+                invalidTokenCount: invalidTokenCount,
+                rateLimitedCount: rateLimitedCount,
+                errorCount: errorCount
+            ),
+            series: series,
+            breakdownByType: breakdown
+        )
+    }
+
+    private func recordTelemetry(
+        mode: TelemetryMode,
+        requestType: TelemetryRequestType,
+        outcome: TelemetryOutcome,
+        clientIdentifier: String?,
+        now: Date
+    ) async {
+        let bucketStartSec = (Int64(now.timeIntervalSince1970) / 3600) * 3600
+        let hashedClient: String?
+        if let clientIdentifier, !clientIdentifier.isEmpty {
+            let salt: String
+            if let existing = cachedTelemetrySalt {
+                salt = existing
+            } else if let loaded = try? await store.telemetrySalt() {
+                cachedTelemetrySalt = loaded
+                salt = loaded
+            } else {
+                salt = "fallback"
+            }
+            let digest = SHA256.hash(data: Data("\(salt):\(mode.rawValue):\(clientIdentifier)".utf8))
+            hashedClient = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        } else {
+            hashedClient = nil
+        }
+
+        try? await store.recordTelemetry(
+            bucketStartSec: bucketStartSec,
+            mode: mode,
+            requestType: requestType,
+            outcome: outcome,
+            clientHash: hashedClient
+        )
+    }
+
     // MARK: - Wakeup endpoints
 
     public func registerWakeup(_ req: WakeupRegisterRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
@@ -144,23 +360,51 @@ public actor RelayEngine {
 
         do {
             try await store.upsertWakeup(row)
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .wakeupRegister,
+                outcome: .ok,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             let tokenShort = PushValidation.sanitizeForLog(token, maxLength: 12)
             logger.info("Registered wakeup: \(tokenShort)... type=\(resolvedType) interval=\(intervalMinutes)m")
             return .ok(SuccessResponse())
         } catch {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .wakeupRegister,
+                outcome: .error,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             logger.error("Failed to register wakeup: \(error)")
             return .internalError(ErrorResponse(error: "Internal server error"))
         }
     }
 
-    public func unregisterWakeup(_ req: PushTokenRequest) async -> RelayOutcome<SuccessResponse> {
+    public func unregisterWakeup(_ req: PushTokenRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken, PushValidation.isValidPushToken(token) else {
             return .badRequest(ErrorResponse(error: "Invalid or missing pushToken"))
         }
         do {
             try await store.deleteWakeup(pushToken: token)
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .wakeupUnregister,
+                outcome: .ok,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             return .ok(SuccessResponse())
         } catch {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .wakeupUnregister,
+                outcome: .error,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             logger.error("Failed to unregister wakeup: \(error)")
             return .internalError(ErrorResponse(error: "Internal server error"))
         }
@@ -178,21 +422,49 @@ public actor RelayEngine {
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())
         do {
             try await store.upsertNightly(deviceToken: token, clockTime: time, timeZone: timeZone, nowMs: nowMs)
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyRegister,
+                outcome: .ok,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             return .ok(SuccessResponse())
         } catch {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyRegister,
+                outcome: .error,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             logger.error("Failed to register nightly: \(error)")
             return .internalError(ErrorResponse(error: "Internal server error"))
         }
     }
 
-    public func unregisterNightly(_ req: PushTokenRequest) async -> RelayOutcome<SuccessResponse> {
+    public func unregisterNightly(_ req: PushTokenRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken, PushValidation.isValidPushToken(token) else {
             return .badRequest(ErrorResponse(error: "Invalid or missing pushToken"))
         }
         do {
             try await store.deleteNightly(deviceToken: token)
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyUnregister,
+                outcome: .ok,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             return .ok(SuccessResponse())
         } catch {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyUnregister,
+                outcome: .error,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             logger.error("Failed to unregister nightly: \(error)")
             return .internalError(ErrorResponse(error: "Internal server error"))
         }
@@ -216,8 +488,22 @@ public actor RelayEngine {
             guard updated else {
                 return .notFound(ErrorResponse(error: "No nightly check registered"))
             }
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyAck,
+                outcome: .ok,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             return .ok(SuccessResponse())
         } catch {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyAck,
+                outcome: .error,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
             logger.error("Failed to ack nightly: \(error)")
             return .internalError(ErrorResponse(error: "Internal server error"))
         }
@@ -246,16 +532,40 @@ public actor RelayEngine {
             dismissalDate: nil,
             alert: req.alert ?? LiveActivityAlert(title: "Charging Started", body: "")
         )
-        return await pushLiveActivity(pushReq, clientIP: clientIP, now: now)
+        return await pushLiveActivityInternal(
+            pushReq,
+            clientIP: clientIP,
+            telemetryMode: .direct,
+            requestTypeOverride: .laStartDirect,
+            clientIdentifierOverride: "tok:\(token)",
+            now: now
+        )
     }
 
     /// Stateless E2EE Live Activity push relay (`POST /liveactivity/push`).
-    /// Forwards `start`, `update`, and `end` events with `priority: 10` to APNs
-    /// and stores nothing.
+    /// Forwards `start`, `update`, and `end` events to APNs and stores nothing.
     public func pushLiveActivity(
         _ req: LiveActivityPushRequest,
         clientIP: String,
         now: Date = Date()
+    ) async -> RelayOutcome<SuccessResponse> {
+        await pushLiveActivityInternal(
+            req,
+            clientIP: clientIP,
+            telemetryMode: .selfHosted,
+            requestTypeOverride: nil,
+            clientIdentifierOverride: nil,
+            now: now
+        )
+    }
+
+    private func pushLiveActivityInternal(
+        _ req: LiveActivityPushRequest,
+        clientIP: String,
+        telemetryMode: TelemetryMode,
+        requestTypeOverride: TelemetryRequestType?,
+        clientIdentifierOverride: String?,
+        now: Date
     ) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken, PushValidation.isValidPushToken(token),
               let event = req.event,
@@ -271,9 +581,31 @@ public actor RelayEngine {
             return .internalError(ErrorResponse(error: "APNs not configured"))
         }
 
+        let reqType: TelemetryRequestType = requestTypeOverride ?? {
+            switch event {
+            case .start: .laPushStart
+            case .update: .laPushUpdate
+            case .end: .laPushEnd
+            }
+        }()
+        let clientId: String = clientIdentifierOverride ?? {
+            let trimmedIP = clientIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedIP.isEmpty && trimmedIP != "unknown" {
+                return "ip:\(trimmedIP)"
+            }
+            return "tok:\(token)"
+        }()
+
         let ipAllowed = await relayIPRateLimiter.allow(key: clientIP, now: now)
         let tokenAllowed = await relayTokenRateLimiter.allow(key: token, now: now)
         guard ipAllowed && tokenAllowed else {
+            await recordTelemetry(
+                mode: telemetryMode,
+                requestType: reqType,
+                outcome: .rateLimited,
+                clientIdentifier: clientId,
+                now: now
+            )
             return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
 
@@ -316,13 +648,34 @@ public actor RelayEngine {
         switch result {
         case .sent:
             totalLiveActivityPushesRelayed += 1
+            await recordTelemetry(
+                mode: telemetryMode,
+                requestType: reqType,
+                outcome: .ok,
+                clientIdentifier: clientId,
+                now: now
+            )
             logger.info("Relayed Live Activity \(event.rawValue) push (p=\(resolvedPriority)) to \(token.prefix(12))...")
             return .ok(SuccessResponse())
         case .payloadTooLarge:
+            await recordTelemetry(
+                mode: telemetryMode,
+                requestType: reqType,
+                outcome: .error,
+                clientIdentifier: clientId,
+                now: now
+            )
             return .payloadTooLarge(ErrorResponse(error: "Payload exceeds 4096-byte APNs limit"))
         case .notConfigured:
             return .internalError(ErrorResponse(error: "APNs not configured"))
         case .failed(let status, let reason, let isInvalidToken):
+            await recordTelemetry(
+                mode: telemetryMode,
+                requestType: reqType,
+                outcome: isInvalidToken ? .invalidToken : .error,
+                clientIdentifier: clientId,
+                now: now
+            )
             logger.warning("Live Activity relay APNs rejection (\(status ?? 0)): \(reason)")
             if isInvalidToken {
                 return .notFound(ErrorResponse(error: "Invalid or expired push token", apnsReason: reason))
@@ -346,23 +699,55 @@ public actor RelayEngine {
             return .internalError(ErrorResponse(error: "APNs not configured"))
         }
 
+        let isWatchOS = req.platform?.lowercased() == "watchos"
+        let reqType: TelemetryRequestType = isWatchOS ? .widgetPushWatchOS : .widgetPushIOS
+        let trimmedIP = clientIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientId = (!trimmedIP.isEmpty && trimmedIP != "unknown") ? "ip:\(trimmedIP)" : "tok:\(token)"
+
         let ipAllowed = await relayIPRateLimiter.allow(key: clientIP, now: now)
         let tokenAllowed = await relayTokenRateLimiter.allow(key: token, now: now)
         guard ipAllowed && tokenAllowed else {
+            await recordTelemetry(
+                mode: .selfHosted,
+                requestType: reqType,
+                outcome: .rateLimited,
+                clientIdentifier: clientId,
+                now: now
+            )
             return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
 
-        let isWatchOS = req.platform?.lowercased() == "watchos"
         let result = await apns.sendWidgetUpdate(deviceToken: token, isWatchOS: isWatchOS)
         switch result {
         case .sent:
+            await recordTelemetry(
+                mode: .selfHosted,
+                requestType: reqType,
+                outcome: .ok,
+                clientIdentifier: clientId,
+                now: now
+            )
             logger.info("Relayed \(isWatchOS ? "watchOS" : "iOS") widget push to \(token.prefix(12))...")
             return .ok(SuccessResponse())
         case .payloadTooLarge:
+            await recordTelemetry(
+                mode: .selfHosted,
+                requestType: reqType,
+                outcome: .error,
+                clientIdentifier: clientId,
+                now: now
+            )
             return .payloadTooLarge(ErrorResponse(error: "Payload exceeds APNs limit"))
         case .notConfigured:
             return .internalError(ErrorResponse(error: "APNs not configured"))
         case .failed(let status, let reason, let isInvalidToken):
+            await recordTelemetry(
+                mode: .selfHosted,
+                requestType: reqType,
+                outcome: isInvalidToken ? .invalidToken : .error,
+                clientIdentifier: clientId,
+                now: now
+            )
             logger.warning("Widget relay APNs rejection (\(status ?? 0)): \(reason)")
             if isInvalidToken {
                 return .notFound(ErrorResponse(error: "Invalid or expired widget push token", apnsReason: reason))
@@ -444,6 +829,13 @@ public actor RelayEngine {
                 )
                 sentCount += 1
                 totalWakeupsSent += 1
+                await recordTelemetry(
+                    mode: .direct,
+                    requestType: .wakeupSent,
+                    outcome: .ok,
+                    clientIdentifier: "tok:\(row.pushToken)",
+                    now: now
+                )
             case .failed(_, let reason, let isInvalidToken):
                 let short = PushValidation.sanitizeForLog(row.pushToken, maxLength: 8)
                 logger.warning("Wakeup APNs error for \(short): \(reason)")
@@ -451,6 +843,13 @@ public actor RelayEngine {
                     try? await store.deleteWakeup(pushToken: row.pushToken)
                     totalInvalidTokensRemoved += 1
                 }
+                await recordTelemetry(
+                    mode: .direct,
+                    requestType: .wakeupSent,
+                    outcome: isInvalidToken ? .invalidToken : .error,
+                    clientIdentifier: "tok:\(row.pushToken)",
+                    now: now
+                )
             case .payloadTooLarge, .notConfigured:
                 break
             }
@@ -473,6 +872,13 @@ public actor RelayEngine {
                 )
                 nightlySent += 1
                 totalNightlySent += 1
+                await recordTelemetry(
+                    mode: .direct,
+                    requestType: .nightlySent,
+                    outcome: .ok,
+                    clientIdentifier: "tok:\(row.deviceToken)",
+                    now: now
+                )
             case .failed(_, let reason, let isInvalidToken):
                 let short = PushValidation.sanitizeForLog(row.deviceToken, maxLength: 8)
                 logger.warning("Nightly APNs error for \(short): \(reason)")
@@ -480,9 +886,22 @@ public actor RelayEngine {
                     try? await store.deleteNightly(deviceToken: row.deviceToken)
                     totalInvalidTokensRemoved += 1
                 }
+                await recordTelemetry(
+                    mode: .direct,
+                    requestType: .nightlySent,
+                    outcome: isInvalidToken ? .invalidToken : .error,
+                    clientIdentifier: "tok:\(row.deviceToken)",
+                    now: now
+                )
             case .payloadTooLarge, .notConfigured:
                 break
             }
+        }
+
+        let nowSec64 = Int64(nowSec)
+        if nowSec64 - lastTelemetryPruneSec >= 3600 {
+            lastTelemetryPruneSec = nowSec64
+            try? await store.pruneTelemetry(beforeSec: nowSec64 - Self.telemetryRetentionSeconds)
         }
 
         if sentCount > 0 || expiredCount > 0 || nightlySent > 0 {

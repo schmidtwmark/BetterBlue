@@ -56,6 +56,7 @@ let package = Package(
             dependencies: [
                 "BetterBlueServerShared",
                 .target(name: "CSQLite", condition: .when(platforms: [.linux])),
+                .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "Hummingbird", package: "hummingbird"),
                 .product(name: "APNSCore", package: "APNSwift"),
                 .product(name: "APNS", package: "APNSwift"),

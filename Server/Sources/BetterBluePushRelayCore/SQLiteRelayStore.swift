@@ -1,3 +1,4 @@
+import Crypto
 import Foundation
 #if canImport(SQLite3)
 import SQLite3
@@ -75,7 +76,33 @@ public actor SQLiteRelayStore: RelayStore {
                 acked_night TEXT,
                 last_outcome TEXT
             );
+            """,
             """
+            CREATE TABLE IF NOT EXISTS relay_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS telemetry_buckets (
+                bucket_start_sec INTEGER NOT NULL,
+                mode TEXT NOT NULL,
+                request_type TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (bucket_start_sec, mode, request_type, outcome)
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS telemetry_clients (
+                bucket_start_sec INTEGER NOT NULL,
+                mode TEXT NOT NULL,
+                client_hash TEXT NOT NULL,
+                PRIMARY KEY (bucket_start_sec, mode, client_hash)
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_buckets_ts ON telemetry_buckets(bucket_start_sec);",
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_clients_ts ON telemetry_clients(bucket_start_sec);"
         ]
         for sql in statements {
             var errMsg: UnsafeMutablePointer<CChar>?
@@ -299,5 +326,128 @@ public actor SQLiteRelayStore: RelayStore {
             ackedNight: columnText(stmt, index: 6),
             lastOutcome: columnText(stmt, index: 7)
         )
+    }
+
+    // MARK: - Telemetry operations
+
+    private var cachedSalt: String?
+
+    public func telemetrySalt() throws -> String {
+        if let cachedSalt { return cachedSalt }
+
+        let select = try prepare("SELECT value FROM relay_meta WHERE key = 'telemetry_salt';")
+        defer { sqlite3_finalize(select) }
+        if sqlite3_step(select) == SQLITE_ROW, let existing = columnText(select, index: 0), !existing.isEmpty {
+            cachedSalt = existing
+            return existing
+        }
+
+        let randomKey = SymmetricKey(size: .bits256)
+        let generated = randomKey.withUnsafeBytes { bytes in
+            bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        let insert = try prepare("""
+            INSERT INTO relay_meta (key, value) VALUES ('telemetry_salt', ?)
+            ON CONFLICT(key) DO NOTHING;
+            """)
+        defer { sqlite3_finalize(insert) }
+        bindText(insert, index: 1, value: generated)
+        try stepDone(insert)
+        cachedSalt = generated
+        return generated
+    }
+
+    public func recordTelemetry(
+        bucketStartSec: Int64,
+        mode: TelemetryMode,
+        requestType: TelemetryRequestType,
+        outcome: TelemetryOutcome,
+        clientHash: String?
+    ) throws {
+        let bucketStmt = try prepare("""
+            INSERT INTO telemetry_buckets (bucket_start_sec, mode, request_type, outcome, count)
+            VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(bucket_start_sec, mode, request_type, outcome)
+            DO UPDATE SET count = count + 1;
+            """)
+        defer { sqlite3_finalize(bucketStmt) }
+        sqlite3_bind_int64(bucketStmt, 1, bucketStartSec)
+        bindText(bucketStmt, index: 2, value: mode.rawValue)
+        bindText(bucketStmt, index: 3, value: requestType.rawValue)
+        bindText(bucketStmt, index: 4, value: outcome.rawValue)
+        try stepDone(bucketStmt)
+
+        if let clientHash, !clientHash.isEmpty {
+            let clientStmt = try prepare("""
+                INSERT OR IGNORE INTO telemetry_clients (bucket_start_sec, mode, client_hash)
+                VALUES (?, ?, ?);
+                """)
+            defer { sqlite3_finalize(clientStmt) }
+            sqlite3_bind_int64(clientStmt, 1, bucketStartSec)
+            bindText(clientStmt, index: 2, value: mode.rawValue)
+            bindText(clientStmt, index: 3, value: clientHash)
+            try stepDone(clientStmt)
+        }
+    }
+
+    public func queryTelemetryBuckets(sinceSec: Int64) throws -> [TelemetryBucketRow] {
+        let stmt = try prepare("""
+            SELECT bucket_start_sec, mode, request_type, outcome, count
+            FROM telemetry_buckets
+            WHERE bucket_start_sec >= ?
+            ORDER BY bucket_start_sec ASC;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, sinceSec)
+        var rows: [TelemetryBucketRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let ts = sqlite3_column_int64(stmt, 0)
+            guard let modeRaw = columnText(stmt, index: 1),
+                  let mode = TelemetryMode(rawValue: modeRaw),
+                  let typeRaw = columnText(stmt, index: 2),
+                  let reqType = TelemetryRequestType(rawValue: typeRaw),
+                  let outcomeRaw = columnText(stmt, index: 3),
+                  let outcome = TelemetryOutcome(rawValue: outcomeRaw) else { continue }
+            rows.append(TelemetryBucketRow(
+                bucketStartSec: ts,
+                mode: mode,
+                requestType: reqType,
+                outcome: outcome,
+                count: Int(sqlite3_column_int64(stmt, 4))
+            ))
+        }
+        return rows
+    }
+
+    public func queryTelemetryClients(sinceSec: Int64) throws -> [TelemetryClientRow] {
+        let stmt = try prepare("""
+            SELECT bucket_start_sec, mode, client_hash
+            FROM telemetry_clients
+            WHERE bucket_start_sec >= ?
+            ORDER BY bucket_start_sec ASC;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, sinceSec)
+        var rows: [TelemetryClientRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let ts = sqlite3_column_int64(stmt, 0)
+            guard let modeRaw = columnText(stmt, index: 1),
+                  let mode = TelemetryMode(rawValue: modeRaw),
+                  let hash = columnText(stmt, index: 2) else { continue }
+            rows.append(TelemetryClientRow(bucketStartSec: ts, mode: mode, clientHash: hash))
+        }
+        return rows
+    }
+
+    public func pruneTelemetry(beforeSec: Int64) throws {
+        let delBuckets = try prepare("DELETE FROM telemetry_buckets WHERE bucket_start_sec < ?;")
+        defer { sqlite3_finalize(delBuckets) }
+        sqlite3_bind_int64(delBuckets, 1, beforeSec)
+        try stepDone(delBuckets)
+
+        let delClients = try prepare("DELETE FROM telemetry_clients WHERE bucket_start_sec < ?;")
+        defer { sqlite3_finalize(delClients) }
+        sqlite3_bind_int64(delClients, 1, beforeSec)
+        try stepDone(delClients)
     }
 }

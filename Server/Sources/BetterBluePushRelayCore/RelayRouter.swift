@@ -18,19 +18,36 @@ public enum RelayRouter {
             return jsonResponse(status: .ok, body: body)
         }
 
+        router.get("/admin") { _, _ -> Response in
+            htmlResponse(status: .ok, body: AdminDashboardHTML.page)
+        }
+
+        router.get("/admin/dashboard") { _, _ -> Response in
+            htmlResponse(status: .ok, body: AdminDashboardHTML.page)
+        }
+
         router.get("/admin/stats") { request, _ -> Response in
-            guard let expected = config.adminToken else {
-                return jsonResponse(status: .notFound, body: ErrorResponse(error: "Admin stats disabled"))
-            }
-            guard let authHeader = request.headers[.authorization],
-                  authHeader == "Bearer \(expected)" else {
-                return jsonResponse(status: .unauthorized, body: ErrorResponse(error: "Unauthorized"))
+            if let authFailure = verifyAdminAuth(request, config: config) {
+                return authFailure
             }
             do {
                 let stats = try await engine.stats()
                 return jsonResponse(status: .ok, body: stats)
             } catch {
                 return jsonResponse(status: .internalServerError, body: ErrorResponse(error: "Failed to load stats"))
+            }
+        }
+
+        router.get("/admin/metrics") { request, _ -> Response in
+            if let authFailure = verifyAdminAuth(request, config: config) {
+                return authFailure
+            }
+            let range = TelemetryRange.parse(request.uri.queryParameters.get("range"))
+            do {
+                let metrics = try await engine.metrics(range: range)
+                return jsonResponse(status: .ok, body: metrics)
+            } catch {
+                return jsonResponse(status: .internalServerError, body: ErrorResponse(error: "Failed to load metrics"))
             }
         }
 
@@ -119,6 +136,39 @@ public enum RelayRouter {
         case .badGateway(let err): jsonResponse(status: .badGateway, body: err)
         case .internalError(let err): jsonResponse(status: .internalServerError, body: err)
         }
+    }
+
+    private static func verifyAdminAuth(_ request: Request, config: RelayConfig) -> Response? {
+        guard let expected = config.adminToken, !expected.isEmpty else {
+            return jsonResponse(status: .notFound, body: ErrorResponse(error: "Admin endpoints disabled"))
+        }
+        guard let authHeader = request.headers[.authorization],
+              constantTimeEqual(authHeader, "Bearer \(expected)") else {
+            return jsonResponse(status: .unauthorized, body: ErrorResponse(error: "Unauthorized"))
+        }
+        return nil
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let aBytes = Array(a.utf8)
+        let bBytes = Array(b.utf8)
+        guard aBytes.count == bBytes.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<aBytes.count {
+            diff |= aBytes[i] ^ bBytes[i]
+        }
+        return diff == 0
+    }
+
+    private static func htmlResponse(status: HTTPResponse.Status, body: String) -> Response {
+        var headers = HTTPFields()
+        headers[.contentType] = "text/html; charset=utf-8"
+        headers[.cacheControl] = "no-store"
+        return Response(
+            status: status,
+            headers: headers,
+            body: .init(byteBuffer: ByteBuffer(bytes: Data(body.utf8)))
+        )
     }
 
     private static func jsonResponse<T: Encodable>(status: HTTPResponse.Status, body: T) -> Response {

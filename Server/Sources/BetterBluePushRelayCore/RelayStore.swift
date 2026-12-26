@@ -71,4 +71,17 @@ public protocol RelayStore: Sendable {
     func listNightlies() async throws -> [NightlyRow]
     func markNightlySent(deviceToken: String, night: String, attempt: Int) async throws -> Bool
     func ackNightly(deviceToken: String, night: String, outcome: String) async throws -> Bool
+
+    // Telemetry (privacy-preserving salted hashes + hourly rollups)
+    func telemetrySalt() async throws -> String
+    func recordTelemetry(
+        bucketStartSec: Int64,
+        mode: TelemetryMode,
+        requestType: TelemetryRequestType,
+        outcome: TelemetryOutcome,
+        clientHash: String?
+    ) async throws
+    func queryTelemetryBuckets(sinceSec: Int64) async throws -> [TelemetryBucketRow]
+    func queryTelemetryClients(sinceSec: Int64) async throws -> [TelemetryClientRow]
+    func pruneTelemetry(beforeSec: Int64) async throws
 }
