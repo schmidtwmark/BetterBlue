@@ -459,7 +459,7 @@ struct PushRelayTests {
             store: store,
             apns: apns,
             config: config,
-            relayIPRateLimiter: SlidingWindowRateLimiter(maxRequests: 3, windowSeconds: 60)
+            registrationIPRateLimiter: SlidingWindowRateLimiter(maxRequests: 3, windowSeconds: 60)
         )
         let router = RelayRouter.build(engine: engine, config: config)
         let app = Application(router: router)

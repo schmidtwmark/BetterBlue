@@ -40,6 +40,9 @@ public actor RelayEngine {
 
     private let relayTokenRateLimiter: SlidingWindowRateLimiter
     private let relayIPRateLimiter: SlidingWindowRateLimiter
+    /// Separate from `relayIPRateLimiter` so registrations and pushes from one
+    /// address do not consume each other's budget.
+    private let registrationIPRateLimiter: SlidingWindowRateLimiter
 
     private var totalWakeupsSent = 0
     private var totalNightlySent = 0
@@ -54,6 +57,7 @@ public actor RelayEngine {
         logger: Logger = Logger(label: "betterblue.push-relay"),
         relayTokenRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 10, windowSeconds: 60),
         relayIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 60, windowSeconds: 60),
+        registrationIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 60, windowSeconds: 60),
         startedAt: Date = Date()
     ) {
         self.store = store
@@ -62,6 +66,7 @@ public actor RelayEngine {
         self.logger = logger
         self.relayTokenRateLimiter = relayTokenRateLimiter
         self.relayIPRateLimiter = relayIPRateLimiter
+        self.registrationIPRateLimiter = registrationIPRateLimiter
         self.startedAt = startedAt
     }
 
@@ -117,7 +122,7 @@ public actor RelayEngine {
                 supported: Self.supportedActivityTypes
             ))
         }
-        guard await relayIPRateLimiter.allow(key: clientIP, now: now) else {
+        guard await registrationIPRateLimiter.allow(key: clientIP, now: now) else {
             return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
 
@@ -186,7 +191,7 @@ public actor RelayEngine {
               let timeZone = req.timeZone, PushValidation.isValidTimeZone(timeZone) else {
             return .badRequest(ErrorResponse(error: "Expected valid pushToken, time (HH:mm), and timeZone"))
         }
-        guard await relayIPRateLimiter.allow(key: clientIP, now: now) else {
+        guard await registrationIPRateLimiter.allow(key: clientIP, now: now) else {
             return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())

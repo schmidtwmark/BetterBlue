@@ -402,7 +402,9 @@ struct BetterBlueServerTests {
                     #expect(res.status == .unauthorized)
                 }
             }
-            // The attacker is still throttled...
+            // Over the cap, wrong tokens get 429 instead of 401. Validation runs first,
+            // so this only changes the status code, not whether a guess can succeed;
+            // fine for 256-bit generated tokens...
             try await client.execute(uri: "/v1/devices", method: .get, headers: badAuth) { res in
                 #expect(res.status == .tooManyRequests)
             }
@@ -426,8 +428,32 @@ struct BetterBlueServerTests {
         #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "6.6.6.6,203.0.113.9 , 10.0.0.1", trustedProxyHops: 2) == "203.0.113.9")
         // Missing header behind a trusted proxy falls back to the peer
         #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: nil, trustedProxyHops: 1) == "10.0.0.2")
-        // Fewer entries than configured hops: use the furthest address available
-        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "203.0.113.9", trustedProxyHops: 3) == "203.0.113.9")
+        // Fewer entries than configured hops: fail closed to the peer, never a client-written entry
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "203.0.113.9", trustedProxyHops: 3) == "10.0.0.2")
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "6.6.6.6", trustedProxyHops: 2) == "10.0.0.2")
+    }
+
+    @Test("Client addresses are normalised: IPv6 to its /64, IPv4-mapped IPv6 to IPv4")
+    func clientAddressNormalisation() {
+        #expect(ClientAddress.normalize("192.0.2.1") == "192.0.2.1")
+        #expect(ClientAddress.normalize("unknown") == "unknown")
+        #expect(ClientAddress.normalize("::ffff:192.0.2.1") == "192.0.2.1")
+        #expect(ClientAddress.normalize("::FFFF:c000:201") == "192.0.2.1")
+        #expect(ClientAddress.normalize("::1") == "0:0:0:0::/64")
+        #expect(ClientAddress.normalize("2001:db8:1:2:aaaa:bbbb:cccc:dddd") == "2001:db8:1:2::/64")
+        #expect(ClientAddress.normalize("2001:db8:1:2:1::9") == ClientAddress.normalize("2001:DB8:1:2::1"))
+        #expect(ClientAddress.normalize("2001:db8:1:3::1") != ClientAddress.normalize("2001:db8:1:2::1"))
+        #expect(ClientAddress.normalize("fe80::1%en0") == "fe80:0:0:0::/64")
+        // Applied by resolve to both the peer and the forwarded entry
+        #expect(ClientAddress.resolve(peer: "::ffff:10.0.0.2", forwardedFor: nil, trustedProxyHops: 0) == "10.0.0.2")
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "2001:db8:1:2::77", trustedProxyHops: 1) == "2001:db8:1:2::/64")
+    }
+
+    @Test("The proxy-misconfiguration warning is claimed once")
+    func oneShotFlagClaimsOnce() {
+        let flag = OneShotFlag()
+        #expect(flag.claim())
+        #expect(!flag.claim())
     }
 
     @Test("Live server keys clients on the TCP peer address, not a spoofed X-Forwarded-For")

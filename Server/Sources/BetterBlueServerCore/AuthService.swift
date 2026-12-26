@@ -163,7 +163,10 @@ public actor AuthService {
         now: Date = Date()
     ) async throws -> PairedDeviceSummary {
         // Validate first: a valid device token is never blocked by failures
-        // other clients sharing this address have run up.
+        // other clients sharing this address have run up. The flip side is that
+        // the limiter only changes the status code for a wrong token (429
+        // instead of 401); it never stops a guess from being checked. That is
+        // acceptable because device tokens are 256-bit generated values.
         if let bearerToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines),
            !bearerToken.isEmpty,
            let device = try await store.authenticateDevice(tokenHash: CredentialCipher.sha256Hex(bearerToken), now: now) {

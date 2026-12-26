@@ -172,6 +172,8 @@ If the server (or `BetterBluePushRelay`) only receives traffic through reverse p
 | Railway | `1` |
 | Fly.io | `2` *(set in `fly.server.toml`)* |
 
+Docker Desktop and other userland-proxy setups usually present every LAN client to the container as the gateway address, so they all share one rate-limit bucket and `TRUSTED_PROXY_HOPS` cannot help.
+
 Leaving it at `0` behind a proxy is safe but makes every client share the proxy's address, so failed pairing attempts from one client also slow down pairing for the others. Setting it higher than the real number of proxies lets clients choose their own rate-limit address, so only set it when every request reaches the server through those proxies.
 
 ---
