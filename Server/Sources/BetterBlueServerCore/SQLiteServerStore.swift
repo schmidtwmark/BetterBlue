@@ -320,6 +320,24 @@ public actor SQLiteServerStore {
         try stepDone(stmt)
     }
 
+    /// Raw stored push-to-start token for a device, regardless of revocation (cleanup checks).
+    public func storedPushToStartToken(deviceId: UUID) throws -> String? {
+        let stmt = try prepare("SELECT push_to_start_token FROM devices WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, deviceId.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return columnText(stmt, 0)
+    }
+
+    /// Raw count of stored Live Activity rows for a device, regardless of revocation (cleanup checks).
+    public func storedLiveActivityCount(deviceId: UUID) throws -> Int {
+        let stmt = try prepare("SELECT COUNT(*) FROM live_activity_registrations WHERE device_id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, deviceId.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
     public func allPushToStartTokens() throws -> [(deviceId: UUID, token: String)] {
         let stmt = try prepare("""
             SELECT id, push_to_start_token
@@ -587,6 +605,8 @@ public actor SQLiteServerStore {
 
     // MARK: - Live Activity Registrations
 
+    /// Writes nothing when the device is unknown or revoked, so no orphan registration
+    /// can appear after revocation.
     public func upsertLiveActivity(_ reg: LiveActivityRegistration) throws {
         // Replace any stale token for the same (device, vin) since BetterBlue runs at most
         // one Live Activity per vehicle on a device at a time.
@@ -605,7 +625,9 @@ public actor SQLiteServerStore {
                 push_token, device_id, vin, account_id, activity_type,
                 vehicle_name, charging_color_name, climate_preset_name, climate_preset_icon,
                 started_at, last_pushed_at, last_polled_at, wakeup_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL)
             ON CONFLICT(push_token) DO UPDATE SET
                 device_id = excluded.device_id,
                 vin = excluded.vin,
@@ -630,6 +652,7 @@ public actor SQLiteServerStore {
         bindOptionalDouble(stmt, 11, reg.lastPushedAt?.timeIntervalSince1970)
         bindOptionalDouble(stmt, 12, reg.lastPolledAt?.timeIntervalSince1970)
         sqlite3_bind_int64(stmt, 13, Int64(reg.wakeupCount))
+        bindText(stmt, 14, reg.deviceId.uuidString)
         try stepDone(stmt)
     }
 

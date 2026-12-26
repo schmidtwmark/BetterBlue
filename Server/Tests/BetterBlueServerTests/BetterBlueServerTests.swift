@@ -415,7 +415,30 @@ struct BetterBlueServerTests {
             now: t0
         )
 
+        // An in-flight command confirmation loop for the device (the loop's display delays keep it
+        // alive well past this test body).
+        try await harness.liveActivity.registerTokens(
+            deviceId: revoked.id,
+            request: LiveActivityTokenRegisterRequest(
+                vin: vin,
+                activityType: "charging",
+                pushToken: String(repeating: "d", count: 64),
+                pendingCommand: "lock"
+            ),
+            now: t0
+        )
+        #expect(await harness.liveActivity.commandConfirmationCount(forDeviceId: revoked.id) == 1)
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: revoked.id) == 1)
+        #expect(try await harness.store.storedPushToStartToken(deviceId: revoked.id) != nil)
+
         #expect(try await harness.auth.revokeDevice(id: revoked.id))
+        await harness.liveActivity.cancelCommandConfirmations(forDeviceId: revoked.id)
+        #expect(await harness.liveActivity.commandConfirmationCount(forDeviceId: revoked.id) == 0)
+
+        // Stored rows themselves are gone, not just filtered out of the lists.
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: revoked.id) == 0)
+        #expect(try await harness.store.storedPushToStartToken(deviceId: revoked.id) == nil)
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: keeper.id) == 1)
 
         #expect(try await harness.store.listLiveActivities().map(\.pushToken) == [validLiveToken])
         #expect(try await harness.store.listLiveActivities(vin: vin).map(\.pushToken) == [validLiveToken])
@@ -437,6 +460,7 @@ struct BetterBlueServerTests {
             now: t0
         )
         #expect(try await harness.store.listLiveActivities().map(\.pushToken) == [validLiveToken])
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: revoked.id) == 0)
 
         _ = await harness.liveActivity.tick(now: t0)
         let pushedTokens = await harness.relay.pushes.compactMap(\.pushToken)

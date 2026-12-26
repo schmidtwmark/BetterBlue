@@ -278,6 +278,22 @@ public actor LiveActivityEngine {
         }
     }
 
+    /// Cancels the command confirmation loops of a device (called when it is revoked) so
+    /// no further encrypted status is pushed to its tokens.
+    public func cancelCommandConfirmations(forDeviceId deviceId: UUID) {
+        let prefix = "\(deviceId.uuidString):"
+        for (key, task) in commandConfirmationTasks where key.hasPrefix(prefix) {
+            task.cancel()
+            clearCommandConfirmation(taskKey: key, vin: String(key.dropFirst(prefix.count)))
+        }
+    }
+
+    /// Number of active command confirmation loops for a device.
+    public func commandConfirmationCount(forDeviceId deviceId: UUID) -> Int {
+        let prefix = "\(deviceId.uuidString):"
+        return commandConfirmationTasks.keys.filter { $0.hasPrefix(prefix) }.count
+    }
+
     /// Polls the vehicle live until `pendingCommand` is confirmed (or fails/times out),
     /// pushing E2EE Live Activity updates so the card stays up until the vehicle actually
     /// reflects the requested state.
