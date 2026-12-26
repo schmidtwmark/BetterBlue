@@ -691,7 +691,9 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityInten
     // locked device, so commands that open the car, start it or change its
     // charging need Face ID / passcode first. Lock and the stop-climate
     // commands stay at the default: they are safe to run while locked.
-    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+    // Unlock asks for authentication on this device, so a voice request
+    // relayed from another device (HomePod Personal Requests) cannot open the car.
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @Parameter(
         title: "Vehicle",
