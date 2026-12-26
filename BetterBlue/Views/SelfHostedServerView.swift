@@ -82,6 +82,7 @@ struct SelfHostedServerView: View {
         let serverURL: String
         let accounts: [BBAccount]
         let serverAccounts: [SelfHostedAccountSummary]
+        let importedCount: Int
     }
 
     /// Account-scoped initializer (from `AccountInfoView` or `MainView` banner).
@@ -207,10 +208,13 @@ struct SelfHostedServerView: View {
             Button("Move to \(SelfHostedConfig.displayHost(for: move.serverURL))") {
                 Task { await confirmAccountMove(move) }
             }
-            Button("Keep Current Connection", role: .cancel) {}
+            Button("Keep Current Connection", role: .cancel) {
+                // Accounts imported in the same pass still count for the Add Account sheet.
+                if move.importedCount > 0, account == nil { onImportedServerAccounts?() }
+            }
         } message: { move in
             Text(
-                "BetterBlue will send the automaker password and PIN for \(move.accounts.map(\.username).joined(separator: ", ")) to \(SelfHostedConfig.displayHost(for: move.serverURL)), and that server will control these vehicles. Only continue if you run this server or trust whoever does."
+                "BetterBlue will send the automaker password and PIN for \(move.accounts.map(\.username).joined(separator: ", ")) to \(SelfHostedConfig.displayHost(for: move.serverURL))\(move.serverURL.lowercased().hasPrefix("http://") ? " over an unencrypted http:// connection" : ""), and that server will control these vehicles. Only continue if you run this server or trust whoever does."
             )
         }
     }
@@ -611,7 +615,11 @@ struct SelfHostedServerView: View {
         isBusy = true
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        // Ask about an account move only after every step above has finished and isBusy is clear.
+        defer {
+            isBusy = false
+            showingAccountMoveConfirmation = pendingAccountMove != nil
+        }
 
         let normalized = SelfHostedConfig.normalizeURL(serverURL)
         activeServerURL = normalized
@@ -639,7 +647,11 @@ struct SelfHostedServerView: View {
         isBusy = true
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        // Ask about an account move only after every step above has finished and isBusy is clear.
+        defer {
+            isBusy = false
+            showingAccountMoveConfirmation = pendingAccountMove != nil
+        }
 
         do {
             let deviceName = UIDevice.current.name
@@ -698,7 +710,11 @@ struct SelfHostedServerView: View {
         isBusy = true
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        // Ask about an account move only after every step above has finished and isBusy is clear.
+        defer {
+            isBusy = false
+            showingAccountMoveConfirmation = pendingAccountMove != nil
+        }
 
         do {
             let serverAccounts = try await SelfHostedClient.listAccounts(serverURL: serverURL)
@@ -756,10 +772,9 @@ struct SelfHostedServerView: View {
         pendingAccountMove = accountsToMove.isEmpty ? nil : PendingAccountMove(
             serverURL: serverURL,
             accounts: accountsToMove,
-            serverAccounts: serverAccounts
+            serverAccounts: serverAccounts,
+            importedCount: importedCount
         )
-        // Ask once this pass is done so a confirmed move doesn't run alongside step 3.
-        defer { showingAccountMoveConfirmation = pendingAccountMove != nil }
 
         // 2. Push the scoped account (when editing one) if it isn't on the server yet
         if let account, account.brandEnum != .fake, account.normalizedSelfHostedServerURL == serverURL {
@@ -820,8 +835,13 @@ struct SelfHostedServerView: View {
 
         do {
             _ = try await syncAccountsWithServer(serverURL: move.serverURL, serverAccounts: move.serverAccounts)
+            await LiveActivityManager.shared.handleSelfHostedModeChanged(serverURL: move.serverURL)
             NotificationCenter.default.post(name: .selfHostedConfigChanged, object: nil)
             await refreshConnectedState(serverURL: move.serverURL)
+            if account == nil, let onImportedServerAccounts {
+                onImportedServerAccounts()
+                return
+            }
             statusMessage = "Moved \(move.accounts.count) account(s) to \(SelfHostedConfig.displayHost(for: move.serverURL))."
         } catch {
             errorMessage = error.localizedDescription
