@@ -19,6 +19,9 @@ public struct ServerConfig: Sendable {
     public let inviteTTLSeconds: TimeInterval
     public let authRateLimitMaxFailures: Int
     public let authRateLimitWindowSeconds: TimeInterval
+    /// Reverse proxies in front of the server whose `X-Forwarded-For` entries are
+    /// trusted (`TRUSTED_PROXY_HOPS`). 0 keys rate limits on the TCP peer address.
+    public let trustedProxyHops: Int
 
     public init(
         host: String = "0.0.0.0",
@@ -35,7 +38,8 @@ public struct ServerConfig: Sendable {
         pollTickSeconds: Int = 15,
         inviteTTLSeconds: TimeInterval = 5 * 60,
         authRateLimitMaxFailures: Int = 5,
-        authRateLimitWindowSeconds: TimeInterval = 60
+        authRateLimitWindowSeconds: TimeInterval = 60,
+        trustedProxyHops: Int = 0
     ) {
         self.host = host
         self.port = port
@@ -52,6 +56,7 @@ public struct ServerConfig: Sendable {
         self.inviteTTLSeconds = inviteTTLSeconds
         self.authRateLimitMaxFailures = authRateLimitMaxFailures
         self.authRateLimitWindowSeconds = authRateLimitWindowSeconds
+        self.trustedProxyHops = max(0, trustedProxyHops)
     }
 
     public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> ServerConfig {
@@ -72,6 +77,7 @@ public struct ServerConfig: Sendable {
             : URL(fileURLWithPath: sqlitePath).deletingLastPathComponent().appendingPathComponent("accounts.json").path
         let cacheTTL = env["STATUS_CACHE_TTL_SECONDS"].flatMap(TimeInterval.init) ?? 30
         let pollTick = env["POLL_TICK_SECONDS"].flatMap(Int.init) ?? 15
+        let trustedProxyHops = env["TRUSTED_PROXY_HOPS"].flatMap(Int.init) ?? 0
 
         return ServerConfig(
             host: host,
@@ -85,7 +91,8 @@ public struct ServerConfig: Sendable {
             accountsSeedJSON: accountsSeedJSON,
             accountsSeedFile: explicitSeedFile ?? defaultSeedFile,
             statusCacheTTLSeconds: cacheTTL,
-            pollTickSeconds: pollTick
+            pollTickSeconds: pollTick,
+            trustedProxyHops: trustedProxyHops
         )
     }
 }

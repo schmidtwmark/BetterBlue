@@ -48,7 +48,8 @@ let package = Package(
         .target(
             name: "BetterBlueServerShared",
             dependencies: [
-                .product(name: "Crypto", package: "swift-crypto")
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "Hummingbird", package: "hummingbird")
             ]
         ),
         .target(

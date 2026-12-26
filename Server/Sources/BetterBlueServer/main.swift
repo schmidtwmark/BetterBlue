@@ -35,7 +35,8 @@ struct BetterBlueServerApp {
             oem: oem,
             liveActivity: liveActivity,
             jobs: jobs,
-            widgetPush: widgetPush
+            widgetPush: widgetPush,
+            trustedProxyHops: config.trustedProxyHops
         )
 
         if let bootstrapToken = await auth.startupBootstrapToken() {

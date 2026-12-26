@@ -77,6 +77,13 @@ public actor SlidingWindowRateLimiter {
         return true
     }
 
+    /// Removes one hit recorded for `key` at `now`, undoing an earlier `allow(key:now:)`.
+    public func refund(key: String, now: Date) {
+        guard var timestamps = hits[key], let index = timestamps.lastIndex(of: now) else { return }
+        timestamps.remove(at: index)
+        hits[key] = timestamps.isEmpty ? nil : timestamps
+    }
+
     private func prune(before cutoff: Date) {
         for (key, timestamps) in hits {
             let kept = timestamps.filter { $0 > cutoff }

@@ -7,10 +7,11 @@ import NIOCore
 public enum RelayRouter {
     private static let maxRequestBodyBytes = 16 * 1024
 
-    public static func build(engine: RelayEngine, config: RelayConfig) -> Router<BasicRequestContext> {
-        let router = Router()
+    public static func build(engine: RelayEngine, config: RelayConfig) -> Router<ClientAddressRequestContext> {
+        let router = Router(context: ClientAddressRequestContext.self)
         router.addMiddleware {
             CORSMiddleware()
+            ClientAddressMiddleware(trustedProxyHops: config.trustedProxyHops)
         }
 
         router.get("/health") { _, _ -> Response in
@@ -34,11 +35,11 @@ public enum RelayRouter {
             }
         }
 
-        router.post("/wakeup") { request, _ -> Response in
+        router.post("/wakeup") { request, context -> Response in
             guard let body: WakeupRegisterRequest = await decodeBody(request) else {
                 return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
             }
-            return outcomeResponse(await engine.registerWakeup(body))
+            return outcomeResponse(await engine.registerWakeup(body, clientIP: context.clientAddress))
         }
 
         router.post("/wakeup/unregister") { request, _ -> Response in
@@ -48,11 +49,11 @@ public enum RelayRouter {
             return outcomeResponse(await engine.unregisterWakeup(body))
         }
 
-        router.post("/nightly") { request, _ -> Response in
+        router.post("/nightly") { request, context -> Response in
             guard let body: NightlyRegisterRequest = await decodeBody(request) else {
                 return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
             }
-            return outcomeResponse(await engine.registerNightly(body))
+            return outcomeResponse(await engine.registerNightly(body, clientIP: context.clientAddress))
         }
 
         router.post("/nightly/unregister") { request, _ -> Response in
@@ -69,36 +70,28 @@ public enum RelayRouter {
             return outcomeResponse(await engine.ackNightly(body))
         }
 
-        router.post("/liveactivity/start") { request, _ -> Response in
+        router.post("/liveactivity/start") { request, context -> Response in
             guard let body: LiveActivityStartRequest = await decodeBody(request) else {
                 return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
             }
-            return outcomeResponse(await engine.startLiveActivity(body, clientIP: extractClientIP(request)))
+            return outcomeResponse(await engine.startLiveActivity(body, clientIP: context.clientAddress))
         }
 
-        router.post("/liveactivity/push") { request, _ -> Response in
+        router.post("/liveactivity/push") { request, context -> Response in
             guard let body: LiveActivityPushRequest = await decodeBody(request) else {
                 return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
             }
-            return outcomeResponse(await engine.pushLiveActivity(body, clientIP: extractClientIP(request)))
+            return outcomeResponse(await engine.pushLiveActivity(body, clientIP: context.clientAddress))
         }
 
-        router.post("/widgets/push") { request, _ -> Response in
+        router.post("/widgets/push") { request, context -> Response in
             guard let body: WidgetPushRequest = await decodeBody(request) else {
                 return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
             }
-            return outcomeResponse(await engine.pushWidgetUpdate(body, clientIP: extractClientIP(request)))
+            return outcomeResponse(await engine.pushWidgetUpdate(body, clientIP: context.clientAddress))
         }
 
         return router
-    }
-
-    private static func extractClientIP(_ request: Request) -> String {
-        if let forwarded = request.headers[HTTPField.Name("X-Forwarded-For")!],
-           let first = forwarded.split(separator: ",").first {
-            return first.trimmingCharacters(in: .whitespaces)
-        }
-        return "unknown"
     }
 
     private static func decodeBody<T: Decodable>(_ request: Request) async -> T? {
