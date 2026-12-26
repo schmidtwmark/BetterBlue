@@ -100,14 +100,15 @@ public actor AuthService {
         accounts: [AccountSummary],
         now: Date = Date()
     ) async throws -> PairResponse {
+        // Reserve a failure slot in one limiter call before any other await, so
+        // concurrent attempts cannot all pass the check; refunded on success.
         let rateKey = "pair:\(clientIP)"
-        guard await failureLimiter.isAllowed(key: rateKey, now: now, record: false) else {
+        guard await failureLimiter.allow(key: rateKey, now: now) else {
             throw AuthError.rateLimited
         }
 
         let trimmedToken = request.token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
-            await recordFailure(key: rateKey, now: now)
             throw AuthError.invalidToken
         }
 
@@ -132,9 +133,9 @@ public actor AuthService {
         }
 
         guard authorized else {
-            await recordFailure(key: rateKey, now: now)
             throw AuthError.invalidToken
         }
+        await failureLimiter.refund(key: rateKey, now: now)
 
         let deviceToken = CredentialCipher.generateToken(prefix: "bb_dev")
         let deviceName = request.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -161,23 +162,18 @@ public actor AuthService {
         clientIP: String,
         now: Date = Date()
     ) async throws -> PairedDeviceSummary {
-        let rateKey = "auth:\(clientIP)"
-        guard await failureLimiter.isAllowed(key: rateKey, now: now, record: false) else {
+        // Validate first: a valid device token is never blocked by failures
+        // other clients sharing this address have run up.
+        if let bearerToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bearerToken.isEmpty,
+           let device = try await store.authenticateDevice(tokenHash: CredentialCipher.sha256Hex(bearerToken), now: now) {
+            return device
+        }
+        // Count the failure and check the limit in one limiter call.
+        guard await failureLimiter.allow(key: "auth:\(clientIP)", now: now) else {
             throw AuthError.rateLimited
         }
-
-        guard let bearerToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !bearerToken.isEmpty else {
-            await recordFailure(key: rateKey, now: now)
-            throw AuthError.unauthorized
-        }
-
-        let hash = CredentialCipher.sha256Hex(bearerToken)
-        guard let device = try await store.authenticateDevice(tokenHash: hash, now: now) else {
-            await recordFailure(key: rateKey, now: now)
-            throw AuthError.unauthorized
-        }
-        return device
+        throw AuthError.unauthorized
     }
 
     /// Creates a single-use, 5-minute invite token for pairing an additional device.
@@ -205,10 +201,6 @@ public actor AuthService {
 
     public func revokeDevice(id: UUID) async throws -> Bool {
         try await store.revokeDevice(id: id)
-    }
-
-    private func recordFailure(key: String, now: Date) async {
-        _ = await failureLimiter.isAllowed(key: key, now: now, record: true)
     }
 
     private func constantTimeEqual(_ a: String, _ b: String) -> Bool {

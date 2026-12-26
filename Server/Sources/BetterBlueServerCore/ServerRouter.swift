@@ -16,9 +16,13 @@ public enum ServerRouter {
         liveActivity: LiveActivityEngine,
         jobs: DelayedJobEngine,
         widgetPush: WidgetPushEngine? = nil,
-        startedAt: Date = Date()
-    ) -> Router<BasicRequestContext> {
-        let router = Router()
+        startedAt: Date = Date(),
+        trustedProxyHops: Int = 0
+    ) -> Router<ClientAddressRequestContext> {
+        let router = Router(context: ClientAddressRequestContext.self)
+        router.addMiddleware {
+            ClientAddressMiddleware(trustedProxyHops: trustedProxyHops)
+        }
 
         // MARK: - Unauthenticated Routes (Health & Pairing ONLY)
 
@@ -35,14 +39,13 @@ public enum ServerRouter {
             )
         }
 
-        router.post("/v1/pair") { request, _ -> Response in
+        router.post("/v1/pair") { request, context -> Response in
             guard let body: PairRequest = await decodeBody(request) else {
                 return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid JSON body"))
             }
-            let clientIP = extractClientIP(request)
             do {
                 let accounts = try await oem.listAccountSummaries()
-                let response = try await auth.pair(request: body, clientIP: clientIP, accounts: accounts)
+                let response = try await auth.pair(request: body, clientIP: context.clientAddress, accounts: accounts)
                 return jsonResponse(status: .ok, body: response)
             } catch let authError as AuthError {
                 return authErrorResponse(authError)
@@ -53,22 +56,22 @@ public enum ServerRouter {
 
         // MARK: - Devices & Invites
 
-        router.post("/v1/invites") { request, _ -> Response in
-            await authenticated(request, auth: auth) { device in
+        router.post("/v1/invites") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { device in
                 let invite = try await auth.createInvite(forDevice: device)
                 return jsonResponse(status: .created, body: invite)
             }
         }
 
-        router.get("/v1/devices") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.get("/v1/devices") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 let devices = try await auth.listDevices()
                 return jsonResponse(status: .ok, body: devices)
             }
         }
 
         router.delete("/v1/devices/:id") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid device id"))
                 }
@@ -82,15 +85,15 @@ public enum ServerRouter {
 
         // MARK: - Accounts & MFA
 
-        router.get("/v1/accounts") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.get("/v1/accounts") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 let accounts = try await oem.listAccountSummaries()
                 return jsonResponse(status: .ok, body: accounts)
             }
         }
 
-        router.post("/v1/accounts") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.post("/v1/accounts") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let body: AccountUpsertRequest = await decodeBody(request) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid JSON body"))
                 }
@@ -100,7 +103,7 @@ public enum ServerRouter {
         }
 
         router.delete("/v1/accounts/:id") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid account id"))
                 }
@@ -113,7 +116,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/accounts/:id/login") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid account id"))
                 }
@@ -123,7 +126,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/accounts/:id/mfa/send") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid account id"))
                 }
@@ -136,7 +139,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/accounts/:id/mfa/verify") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid account id"))
                 }
@@ -149,7 +152,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/accounts/:id/mfa/complete") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid account id"))
                 }
@@ -163,8 +166,8 @@ public enum ServerRouter {
 
         // MARK: - Vehicles, Status, Commands, Trips, Surround View
 
-        router.get("/v1/vehicles") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.get("/v1/vehicles") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 let refresh = request.uri.queryParameters.get("refresh") == "true"
                 let vehicles = try await oem.listVehicles(refresh: refresh)
                 return jsonResponse(status: .ok, body: vehicles)
@@ -172,7 +175,7 @@ public enum ServerRouter {
         }
 
         router.get("/v1/vehicles/:vin/status") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -184,7 +187,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/vehicles/:vin/commands") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -197,7 +200,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/vehicles/:vin/commands/delayed") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -210,7 +213,7 @@ public enum ServerRouter {
         }
 
         router.get("/v1/vehicles/:vin/trips/summary") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -220,7 +223,7 @@ public enum ServerRouter {
         }
 
         router.get("/v1/vehicles/:vin/trips/info") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -232,7 +235,7 @@ public enum ServerRouter {
         }
 
         router.get("/v1/vehicles/:vin/surround-view") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -242,7 +245,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/vehicles/:vin/surround-view/capture") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -252,7 +255,7 @@ public enum ServerRouter {
         }
 
         router.post("/v1/vehicles/:vin/surround-view/imagery") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let vin = context.parameters.get("vin"), !vin.isEmpty else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Missing vin"))
                 }
@@ -269,8 +272,8 @@ public enum ServerRouter {
 
         // MARK: - Live Activity Tokens & Delayed Jobs
 
-        router.post("/v1/liveactivity/tokens") { request, _ -> Response in
-            await authenticated(request, auth: auth) { device in
+        router.post("/v1/liveactivity/tokens") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { device in
                 guard let body: LiveActivityTokenRegisterRequest = await decodeBody(request) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid JSON body"))
                 }
@@ -279,8 +282,8 @@ public enum ServerRouter {
             }
         }
 
-        router.delete("/v1/liveactivity/tokens") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.delete("/v1/liveactivity/tokens") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let body: LiveActivityTokenUnregisterRequest = await decodeBody(request) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid JSON body"))
                 }
@@ -291,8 +294,8 @@ public enum ServerRouter {
 
         // MARK: - WidgetKit Push Tokens
 
-        router.post("/v1/widgets/tokens") { request, _ -> Response in
-            await authenticated(request, auth: auth) { device in
+        router.post("/v1/widgets/tokens") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { device in
                 guard let widgetPush else {
                     return jsonResponse(status: .serviceUnavailable, body: ServerAPIErrorResponse(error: "Widget push not configured"))
                 }
@@ -304,8 +307,8 @@ public enum ServerRouter {
             }
         }
 
-        router.delete("/v1/widgets/tokens") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.delete("/v1/widgets/tokens") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let widgetPush else {
                     return jsonResponse(status: .serviceUnavailable, body: ServerAPIErrorResponse(error: "Widget push not configured"))
                 }
@@ -317,8 +320,8 @@ public enum ServerRouter {
             }
         }
 
-        router.get("/v1/jobs") { request, _ -> Response in
-            await authenticated(request, auth: auth) { _ in
+        router.get("/v1/jobs") { request, context -> Response in
+            await authenticated(request, context: context, auth: auth) { _ in
                 let includeCompleted = request.uri.queryParameters.get("all") == "true"
                 let allJobs = try await jobs.listJobs(includeCompleted: includeCompleted)
                 return jsonResponse(status: .ok, body: allJobs)
@@ -326,7 +329,7 @@ public enum ServerRouter {
         }
 
         router.delete("/v1/jobs/:id") { request, context -> Response in
-            await authenticated(request, auth: auth) { _ in
+            await authenticated(request, context: context, auth: auth) { _ in
                 guard let idStr = context.parameters.get("id"), let id = UUID(uuidString: idStr) else {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid job id"))
                 }
@@ -344,13 +347,13 @@ public enum ServerRouter {
 
     private static func authenticated(
         _ request: Request,
+        context: ClientAddressRequestContext,
         auth: AuthService,
         handler: (PairedDeviceSummary) async throws -> Response
     ) async -> Response {
         let bearer = extractBearerToken(request)
-        let clientIP = extractClientIP(request)
         do {
-            let device = try await auth.authenticate(bearerToken: bearer, clientIP: clientIP)
+            let device = try await auth.authenticate(bearerToken: bearer, clientIP: context.clientAddress)
             return try await handler(device)
         } catch let authError as AuthError {
             return authErrorResponse(authError)
@@ -364,18 +367,6 @@ public enum ServerRouter {
         let prefix = "Bearer "
         guard header.hasPrefix(prefix) else { return nil }
         return String(header.dropFirst(prefix.count))
-    }
-
-    private static func extractClientIP(_ request: Request) -> String {
-        if let forwarded = request.headers[HTTPField.Name("X-Forwarded-For")!],
-           let first = forwarded.split(separator: ",").first {
-            let trimmed = first.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        if let realIP = request.headers[HTTPField.Name("X-Real-IP")!], !realIP.isEmpty {
-            return realIP
-        }
-        return "unknown"
     }
 
     private static func authErrorResponse(_ error: AuthError) -> Response {

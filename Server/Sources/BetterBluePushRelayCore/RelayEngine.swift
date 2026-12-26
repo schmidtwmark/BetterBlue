@@ -101,7 +101,11 @@ public actor RelayEngine {
 
     // MARK: - Wakeup endpoints
 
-    public func registerWakeup(_ req: WakeupRegisterRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
+    public func registerWakeup(
+        _ req: WakeupRegisterRequest,
+        clientIP: String,
+        now: Date = Date()
+    ) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken, PushValidation.isValidPushToken(token) else {
             return .badRequest(ErrorResponse(error: "Invalid or missing pushToken"))
         }
@@ -112,6 +116,9 @@ public actor RelayEngine {
                 error: "Unsupported activityType",
                 supported: Self.supportedActivityTypes
             ))
+        }
+        guard await relayIPRateLimiter.allow(key: clientIP, now: now) else {
+            return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
 
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())
@@ -168,12 +175,19 @@ public actor RelayEngine {
 
     // MARK: - Nightly endpoints
 
-    public func registerNightly(_ req: NightlyRegisterRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
+    public func registerNightly(
+        _ req: NightlyRegisterRequest,
+        clientIP: String,
+        now: Date = Date()
+    ) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken,
               PushValidation.isValidPushToken(token),
               let time = req.time, PushValidation.parseClockTime(time) != nil,
               let timeZone = req.timeZone, PushValidation.isValidTimeZone(timeZone) else {
             return .badRequest(ErrorResponse(error: "Expected valid pushToken, time (HH:mm), and timeZone"))
+        }
+        guard await relayIPRateLimiter.allow(key: clientIP, now: now) else {
+            return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())
         do {

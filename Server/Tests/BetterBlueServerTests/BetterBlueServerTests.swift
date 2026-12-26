@@ -233,7 +233,7 @@ struct BetterBlueServerTests {
         vin: String = "KM8KRDDF0PU123456",
         accountId: UUID = UUID()
     ) async throws -> (
-        app: Application<RouterResponder<BasicRequestContext>>,
+        app: Application<RouterResponder<ClientAddressRequestContext>>,
         store: SQLiteServerStore,
         auth: AuthService,
         oem: OEMSessionManager,
@@ -277,6 +277,7 @@ struct BetterBlueServerTests {
     func pairingInviteAndRevocationLifecycle() async throws {
         let bootstrap = "bb_pair_secret_initial_token"
         let harness = try await makeTestHarness(bootstrapToken: bootstrap)
+        let auth = harness.auth
 
         try await harness.app.test(.router) { client in
             // 1. Health is public; protected routes require Bearer auth
@@ -290,24 +291,21 @@ struct BetterBlueServerTests {
                 #expect(res.status == .unauthorized)
             }
 
-            // 2. Brute-force pairing rate limits after 5 failed attempts from same IP
-            let badHeaders: HTTPFields = [HTTPField.Name("X-Forwarded-For")!: "203.0.113.10"]
+            // 2. Brute-force pairing rate limits after 5 failed attempts from the same address
+            //    (called directly: the router test client has a single peer address)
             for _ in 0..<5 {
-                let body = try isoEncoder.encode(PairRequest(token: "wrong-token"))
-                try await client.execute(uri: "/v1/pair", method: .post, headers: badHeaders, body: ByteBuffer(bytes: body)) { res in
-                    #expect(res.status == .unauthorized)
+                await #expect(throws: AuthError.invalidToken) {
+                    _ = try await auth.pair(request: PairRequest(token: "wrong-token"), clientIP: "203.0.113.10", accounts: [])
                 }
             }
-            let sixthBody = try isoEncoder.encode(PairRequest(token: bootstrap))
-            try await client.execute(uri: "/v1/pair", method: .post, headers: badHeaders, body: ByteBuffer(bytes: sixthBody)) { res in
-                #expect(res.status == .tooManyRequests)
+            await #expect(throws: AuthError.rateLimited) {
+                _ = try await auth.pair(request: PairRequest(token: bootstrap), clientIP: "203.0.113.10", accounts: [])
             }
 
-            // 3. Legitimate first-device pairing from another IP consumes bootstrap token
-            let goodHeaders: HTTPFields = [HTTPField.Name("X-Forwarded-For")!: "198.51.100.5"]
+            // 3. Legitimate first-device pairing from another address consumes bootstrap token
             let pairBody = try isoEncoder.encode(PairRequest(token: bootstrap, deviceName: "Mark's iPhone", platform: "iOS"))
             var device1: PairResponse?
-            try await client.execute(uri: "/v1/pair", method: .post, headers: goodHeaders, body: ByteBuffer(bytes: pairBody)) { res in
+            try await client.execute(uri: "/v1/pair", method: .post, body: ByteBuffer(bytes: pairBody)) { res in
                 #expect(res.status == .ok)
                 device1 = try isoDecoder.decode(PairResponse.self, from: Data(res.body.readableBytesView))
             }
@@ -316,7 +314,7 @@ struct BetterBlueServerTests {
             #expect(try LiveActivityCipher.parseKey(base64: d1.liveActivityEncryptionKey).bitCount == 256)
 
             // Replaying the bootstrap token MUST fail
-            try await client.execute(uri: "/v1/pair", method: .post, headers: goodHeaders, body: ByteBuffer(bytes: pairBody)) { res in
+            try await client.execute(uri: "/v1/pair", method: .post, body: ByteBuffer(bytes: pairBody)) { res in
                 #expect(res.status == .unauthorized)
             }
 
@@ -356,6 +354,130 @@ struct BetterBlueServerTests {
                 #expect(res.status == .unauthorized)
             }
         }
+    }
+
+    @Test("Spoofed X-Forwarded-For / X-Real-IP do not move a client into a fresh rate-limit bucket")
+    func spoofedForwardedHeadersDoNotChangeRateLimitBucket() async throws {
+        let bootstrap = "bb_pair_spoofed_header_token"
+        let harness = try await makeTestHarness(bootstrapToken: bootstrap)
+
+        try await harness.app.test(.router) { client in
+            for attempt in 1...5 {
+                let headers: HTTPFields = [
+                    HTTPField.Name("X-Forwarded-For")!: "203.0.113.\(attempt)",
+                    HTTPField.Name("X-Real-IP")!: "203.0.113.\(attempt)"
+                ]
+                let body = try isoEncoder.encode(PairRequest(token: "wrong-token"))
+                try await client.execute(uri: "/v1/pair", method: .post, headers: headers, body: ByteBuffer(bytes: body)) { res in
+                    #expect(res.status == .unauthorized)
+                }
+            }
+            // A fresh forwarded address must not reset the limit for the same peer.
+            let headers: HTTPFields = [
+                HTTPField.Name("X-Forwarded-For")!: "198.51.100.77",
+                HTTPField.Name("X-Real-IP")!: "198.51.100.77"
+            ]
+            let body = try isoEncoder.encode(PairRequest(token: bootstrap))
+            try await client.execute(uri: "/v1/pair", method: .post, headers: headers, body: ByteBuffer(bytes: body)) { res in
+                #expect(res.status == .tooManyRequests)
+            }
+        }
+    }
+
+    @Test("A flood of bad bearer tokens from the same address does not lock out a valid device token")
+    func badTokenFloodDoesNotLockOutValidToken() async throws {
+        let harness = try await makeTestHarness()
+
+        try await harness.app.test(.router) { client in
+            let pairBody = try isoEncoder.encode(PairRequest(token: "bb_pair_testbootstrap1234567890"))
+            var token = ""
+            try await client.execute(uri: "/v1/pair", method: .post, body: ByteBuffer(bytes: pairBody)) { res in
+                #expect(res.status == .ok)
+                token = try isoDecoder.decode(PairResponse.self, from: Data(res.body.readableBytesView)).deviceToken
+            }
+
+            let badAuth: HTTPFields = [.authorization: "Bearer bb_dev_not_a_real_token"]
+            for _ in 0..<5 {
+                try await client.execute(uri: "/v1/devices", method: .get, headers: badAuth) { res in
+                    #expect(res.status == .unauthorized)
+                }
+            }
+            // The attacker is still throttled...
+            try await client.execute(uri: "/v1/devices", method: .get, headers: badAuth) { res in
+                #expect(res.status == .tooManyRequests)
+            }
+            // ...but the paired device sharing that address keeps working.
+            let goodAuth: HTTPFields = [.authorization: "Bearer \(token)"]
+            try await client.execute(uri: "/v1/devices", method: .get, headers: goodAuth) { res in
+                #expect(res.status == .ok)
+            }
+        }
+    }
+
+    @Test("Client address ignores X-Forwarded-For by default and takes the right-most untrusted hop when opted in")
+    func clientAddressResolution() {
+        // Default: forwarded header is client-controlled and ignored
+        #expect(ClientAddress.resolve(peer: "192.0.2.1", forwardedFor: "203.0.113.9", trustedProxyHops: 0) == "192.0.2.1")
+        #expect(ClientAddress.resolve(peer: nil, forwardedFor: "203.0.113.9", trustedProxyHops: 0) == "unknown")
+        // One trusted proxy: the entry it appended (right-most) is the client
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "6.6.6.6, 203.0.113.9", trustedProxyHops: 1) == "203.0.113.9")
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "203.0.113.9", trustedProxyHops: 1) == "203.0.113.9")
+        // Two trusted proxies: skip the inner proxy's entry
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "6.6.6.6,203.0.113.9 , 10.0.0.1", trustedProxyHops: 2) == "203.0.113.9")
+        // Missing header behind a trusted proxy falls back to the peer
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: nil, trustedProxyHops: 1) == "10.0.0.2")
+        // Fewer entries than configured hops: use the furthest address available
+        #expect(ClientAddress.resolve(peer: "10.0.0.2", forwardedFor: "203.0.113.9", trustedProxyHops: 3) == "203.0.113.9")
+    }
+
+    @Test("Live server keys clients on the TCP peer address, not a spoofed X-Forwarded-For")
+    func liveServerUsesPeerAddress() async throws {
+        // The live test server binds and connects over "localhost" (IPv4 or IPv6 loopback).
+        for (hops, expected) in [(0, ["127.0.0.1", "::1"]), (1, ["203.0.113.9"])] {
+            let router = Router(context: ClientAddressRequestContext.self)
+            router.addMiddleware {
+                ClientAddressMiddleware(trustedProxyHops: hops)
+            }
+            router.get("/whoami") { _, context -> String in
+                context.clientAddress
+            }
+            let app = Application(router: router)
+            try await app.test(.live) { client in
+                let headers: HTTPFields = [HTTPField.Name("X-Forwarded-For")!: "6.6.6.6, 203.0.113.9"]
+                try await client.execute(uri: "/whoami", method: .get, headers: headers) { res in
+                    #expect(res.status == .ok)
+                    #expect(expected.contains(String(buffer: res.body)))
+                }
+            }
+        }
+    }
+
+    @Test("Concurrent bad pairing attempts cannot exceed the failure cap")
+    func concurrentPairFailuresRespectCap() async throws {
+        let harness = try await makeTestHarness()
+        let auth = harness.auth
+
+        let outcomes = await withTaskGroup(of: AuthError?.self) { group in
+            for _ in 0..<20 {
+                group.addTask {
+                    do {
+                        _ = try await auth.pair(request: PairRequest(token: "wrong-token"), clientIP: "203.0.113.50", accounts: [])
+                        return nil
+                    } catch let error as AuthError {
+                        return error
+                    } catch {
+                        return nil
+                    }
+                }
+            }
+            var results: [AuthError?] = []
+            for await outcome in group {
+                results.append(outcome)
+            }
+            return results
+        }
+        #expect(outcomes.filter { $0 == .invalidToken }.count == 5)
+        #expect(outcomes.filter { $0 == .rateLimited }.count == 15)
     }
 
     @Test("Accounts, MFA passthrough, vehicles, commands, trips, and surround view proxy end-to-end")

@@ -264,6 +264,7 @@ struct PushRelayTests {
         // L3 fast charger (2 min) without startAt -> seeds lastPushTime = t0
         let r1 = await engine.registerWakeup(
             WakeupRegisterRequest(pushToken: validTokenA, activityType: "charging", intervalMinutes: 2),
+            clientIP: "192.0.2.10",
             now: t0
         )
         guard case .ok = r1 else { Issue.record("Expected ok"); return }
@@ -276,6 +277,7 @@ struct PushRelayTests {
                 startAt: (t0.timeIntervalSince1970 + 300) * 1000,
                 intervalMinutes: 15
             ),
+            clientIP: "192.0.2.10",
             now: t0
         )
         guard case .ok = r2 else { Issue.record("Expected ok"); return }
@@ -283,6 +285,7 @@ struct PushRelayTests {
         // Out-of-range interval clamps (999 -> 30) and debug ignores intervalMinutes (always 1)
         _ = await engine.registerWakeup(
             WakeupRegisterRequest(pushToken: validTokenC, activityType: "charging", intervalMinutes: 999),
+            clientIP: "192.0.2.10",
             now: t0
         )
         let rows = try await store.listWakeups()
@@ -330,6 +333,7 @@ struct PushRelayTests {
 
         _ = await engine.registerNightly(
             NightlyRegisterRequest(pushToken: validTokenA, time: "23:00", timeZone: "America/Chicago"),
+            clientIP: "192.0.2.10",
             now: elevenPM.addingTimeInterval(-3600)
         )
 
@@ -347,6 +351,7 @@ struct PushRelayTests {
         // Re-sync nightly time during same night -> must preserve ackedNight!
         _ = await engine.registerNightly(
             NightlyRegisterRequest(pushToken: validTokenA, time: "23:05", timeZone: "America/Chicago"),
+            clientIP: "192.0.2.10",
             now: elevenPM.addingTimeInterval(120)
         )
         let row = try await store.getNightly(deviceToken: validTokenA)
@@ -443,6 +448,59 @@ struct PushRelayTests {
         #expect(try await store.listWakeups().isEmpty)
         #expect(await apns.liveStartCalls.count == 1)
         #expect(await apns.liveUpdateCalls.count == 2)
+    }
+
+    @Test("Wakeup and nightly registration are throttled by the per-IP limiter, ignoring spoofed X-Forwarded-For")
+    func registrationIsRateLimitedPerIP() async throws {
+        let store = try SQLiteRelayStore(path: ":memory:")
+        let apns = MockAPNSSender()
+        let config = RelayConfig(sqlitePath: ":memory:", apnsEnvironment: "development")
+        let engine = RelayEngine(
+            store: store,
+            apns: apns,
+            config: config,
+            relayIPRateLimiter: SlidingWindowRateLimiter(maxRequests: 3, windowSeconds: 60)
+        )
+        let router = RelayRouter.build(engine: engine, config: config)
+        let app = Application(router: router)
+        let forwardedFor = HTTPField.Name("X-Forwarded-For")!
+
+        try await app.test(.router) { client in
+            for (index, token) in [validTokenA, validTokenB, validTokenC].enumerated() {
+                let body = try JSONEncoder().encode(WakeupRegisterRequest(pushToken: token))
+                let headers: HTTPFields = [forwardedFor: "203.0.113.\(index + 1)"]
+                try await client.execute(uri: "/wakeup", method: .post, headers: headers, body: ByteBuffer(bytes: body)) { res in
+                    #expect(res.status == .ok)
+                }
+            }
+
+            let extraWakeup = try JSONEncoder().encode(
+                WakeupRegisterRequest(pushToken: String(repeating: "e", count: 64))
+            )
+            try await client.execute(
+                uri: "/wakeup",
+                method: .post,
+                headers: [forwardedFor: "198.51.100.9"],
+                body: ByteBuffer(bytes: extraWakeup)
+            ) { res in
+                #expect(res.status == .tooManyRequests)
+            }
+
+            let nightly = try JSONEncoder().encode(
+                NightlyRegisterRequest(pushToken: validTokenA, time: "23:00", timeZone: "America/Chicago")
+            )
+            try await client.execute(
+                uri: "/nightly",
+                method: .post,
+                headers: [forwardedFor: "198.51.100.10"],
+                body: ByteBuffer(bytes: nightly)
+            ) { res in
+                #expect(res.status == .tooManyRequests)
+            }
+        }
+
+        #expect(try await store.listWakeups().count == 3)
+        #expect(try await store.listNightlies().isEmpty)
     }
 
     @Test("Stateless /widgets/push relays iOS and watchOS widget pushes and handles invalid tokens")
