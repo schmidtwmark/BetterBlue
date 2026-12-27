@@ -313,6 +313,14 @@ public enum PublicStatusHTML {
       medium: 'Moderate report volume',
       high: 'High report volume'
     };
+    const REGION_FLAG = {
+      US: '🇺🇸', CA: '🇨🇦', EU: '🇪🇺', AU: '🇦🇺',
+      CN: '🇨🇳', IN: '🇮🇳', JP: '🇯🇵', BR: '🇧🇷', NZ: '🇳🇿'
+    };
+    function regionWithFlag(code, label) {
+      const flag = REGION_FLAG[String(code || '').toUpperCase()] || '';
+      return flag ? `${flag} ${label}` : label;
+    }
 
     function pillHTML(state, rate) {
       const label = STATE_LABEL[state] || 'No Data';
@@ -343,7 +351,7 @@ public enum PublicStatusHTML {
       const groups = new Map();
       for (const r of data.regions) {
         const key = groupBy === 'region' ? r.region : r.brand;
-        const label = groupBy === 'region' ? r.regionLabel : r.brandLabel;
+        const label = groupBy === 'region' ? regionWithFlag(r.region, r.regionLabel) : r.brandLabel;
         if (!groups.has(key)) groups.set(key, { label, items: [] });
         groups.get(key).items.push(r);
       }
@@ -353,7 +361,7 @@ public enum PublicStatusHTML {
       for (const { label, items } of groups.values()) {
         html += `<tr class="group-row"><td colspan="5">${escapeHTML(label)}</td></tr>`;
         for (const r of items) {
-          const name = groupBy === 'region' ? r.brandLabel : r.regionLabel;
+          const name = groupBy === 'region' ? r.brandLabel : regionWithFlag(r.region, r.regionLabel);
           html += `
             <tr>
               <td>

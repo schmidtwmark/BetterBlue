@@ -238,7 +238,7 @@ struct AddAccountView: View {
             if selectedBrand != .fake {
                 Picker("Region", selection: $selectedRegion) {
                     ForEach(Region.allCases, id: \.self) { region in
-                        Text(region.displayName).tag(region)
+                        Text(region.displayNameWithFlag).tag(region)
                     }
                 }
                 .pickerStyle(MenuPickerStyle())

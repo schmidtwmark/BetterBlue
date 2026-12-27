@@ -284,7 +284,7 @@ struct RegionalStatusView: View {
 
         for entry in entries {
             let key = grouping == .region ? entry.region : entry.brand
-            let title = grouping == .region ? entry.regionLabel : entry.brandLabel
+            let title = grouping == .region ? entry.regionDisplayWithFlag : entry.brandLabel
             if buckets[key] == nil {
                 order.append(key)
                 titles[key] = title
@@ -448,7 +448,7 @@ struct RegionalStatusView: View {
 
     @ViewBuilder
     private func statusRow(for entry: RegionalStatusEntry) -> some View {
-        let primaryLabel = grouping == .region ? entry.brandLabel : entry.regionLabel
+        let primaryLabel = grouping == .region ? entry.brandLabel : entry.regionDisplayWithFlag
         let showCategories = hasAnyCategoryData(entry)
 
         VStack(alignment: .leading, spacing: showCategories ? 8 : 4) {

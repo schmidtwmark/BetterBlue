@@ -78,6 +78,29 @@ struct RegionalStatusEntry: Codable, Sendable, Equatable, Identifiable {
 
     var id: String { "\(brand):\(region)" }
 
+    var regionFlag: String {
+        Self.flag(forRegionCode: region)
+    }
+
+    var regionDisplayWithFlag: String {
+        regionFlag.isEmpty ? regionLabel : "\(regionFlag) \(regionLabel)"
+    }
+
+    static func flag(forRegionCode code: String) -> String {
+        switch code.uppercased() {
+        case "US": "🇺🇸"
+        case "CA": "🇨🇦"
+        case "EU": "🇪🇺"
+        case "AU": "🇦🇺"
+        case "CN": "🇨🇳"
+        case "IN": "🇮🇳"
+        case "JP": "🇯🇵"
+        case "BR": "🇧🇷"
+        case "NZ": "🇳🇿"
+        default: ""
+        }
+    }
+
     var summaryDetail: String {
         switch status {
         case .healthy:
@@ -116,6 +139,16 @@ struct RegionalStatusEntry: Codable, Sendable, Equatable, Identifiable {
             names.append("command")
         }
         return names
+    }
+}
+
+extension Region {
+    var flagEmoji: String {
+        RegionalStatusEntry.flag(forRegionCode: rawValue)
+    }
+
+    var displayNameWithFlag: String {
+        flagEmoji.isEmpty ? displayName : "\(flagEmoji) \(displayName)"
     }
 }
 

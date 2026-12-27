@@ -1436,6 +1436,14 @@ public enum AdminDashboardHTML {
     function esc(s) {
       return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
+    const REGION_FLAG = {
+      US: '🇺🇸', CA: '🇨🇦', EU: '🇪🇺', AU: '🇦🇺',
+      CN: '🇨🇳', IN: '🇮🇳', JP: '🇯🇵', BR: '🇧🇷', NZ: '🇳🇿'
+    };
+    function regionFlagPrefix(code) {
+      const f = REGION_FLAG[String(code || '').toUpperCase()] || '';
+      return f ? f + ' ' : '';
+    }
 
     function healthPillClass(rate) {
       if (rate >= 0.85) return 'ok';
@@ -1538,7 +1546,7 @@ public enum AdminDashboardHTML {
           }
 
           return `<tr class="region-row" data-rkey="${esc(key)}">
-            <td><strong>${expanded ? '▾ ' : '▸ '}${esc(r.brandLabel)} ${esc(r.regionLabel)}</strong><div>${protos}</div></td>
+            <td><strong>${expanded ? '▾ ' : '▸ '}${regionFlagPrefix(r.region)}${esc(r.brandLabel)} ${esc(r.regionLabel)}</strong><div>${protos}</div></td>
             <td><span class="health-pill ${cls}">${pct}%</span></td>
             <td class="num">${fmtNum(r.total)}</td>
             <td class="num">${fmtNum(r.ok)} / ${fmtNum(r.error)}</td>
