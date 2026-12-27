@@ -16,6 +16,9 @@ primary_region = "iad"
   PORT = "8080"
   SQLITE_PATH = "/data/server.sqlite"
   PUSH_RELAY_URL = "https://betterblue-push-relay-production.up.railway.app"
+  # Fly's proxy appends the client address and then the app's own Fly IP to
+  # X-Forwarded-For, so the client is the 2nd entry from the right.
+  TRUSTED_PROXY_HOPS = "2"
 
 [mounts]
   source = "betterblue_data"

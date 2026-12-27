@@ -41,6 +41,9 @@ public actor RelayEngine {
 
     private let relayTokenRateLimiter: SlidingWindowRateLimiter
     private let relayIPRateLimiter: SlidingWindowRateLimiter
+    /// Separate from `relayIPRateLimiter` so registrations and pushes from one
+    /// address do not consume each other's budget.
+    private let registrationIPRateLimiter: SlidingWindowRateLimiter
 
     private var totalWakeupsSent = 0
     private var totalNightlySent = 0
@@ -59,6 +62,7 @@ public actor RelayEngine {
         logger: Logger = Logger(label: "betterblue.push-relay"),
         relayTokenRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 10, windowSeconds: 60),
         relayIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 60, windowSeconds: 60),
+        registrationIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 60, windowSeconds: 60),
         startedAt: Date = Date()
     ) {
         self.store = store
@@ -67,6 +71,7 @@ public actor RelayEngine {
         self.logger = logger
         self.relayTokenRateLimiter = relayTokenRateLimiter
         self.relayIPRateLimiter = relayIPRateLimiter
+        self.registrationIPRateLimiter = registrationIPRateLimiter
         self.startedAt = startedAt
     }
 
@@ -318,7 +323,11 @@ public actor RelayEngine {
 
     // MARK: - Wakeup endpoints
 
-    public func registerWakeup(_ req: WakeupRegisterRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
+    public func registerWakeup(
+        _ req: WakeupRegisterRequest,
+        clientIP: String = "unknown",
+        now: Date = Date()
+    ) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken, PushValidation.isValidPushToken(token) else {
             return .badRequest(ErrorResponse(error: "Invalid or missing pushToken"))
         }
@@ -329,6 +338,16 @@ public actor RelayEngine {
                 error: "Unsupported activityType",
                 supported: Self.supportedActivityTypes
             ))
+        }
+        guard await registrationIPRateLimiter.allow(key: clientIP, now: now) else {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .wakeupRegister,
+                outcome: .rateLimited,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
+            return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
 
         let startAtMs: Int64? = req.startAt.flatMap { PushValidation.integer($0, rounding: .down) }
@@ -419,12 +438,26 @@ public actor RelayEngine {
 
     // MARK: - Nightly endpoints
 
-    public func registerNightly(_ req: NightlyRegisterRequest, now: Date = Date()) async -> RelayOutcome<SuccessResponse> {
+    public func registerNightly(
+        _ req: NightlyRegisterRequest,
+        clientIP: String = "unknown",
+        now: Date = Date()
+    ) async -> RelayOutcome<SuccessResponse> {
         guard let token = req.pushToken,
               PushValidation.isValidPushToken(token),
               let time = req.time, PushValidation.parseClockTime(time) != nil,
               let timeZone = req.timeZone, PushValidation.isValidTimeZone(timeZone) else {
             return .badRequest(ErrorResponse(error: "Expected valid pushToken, time (HH:mm), and timeZone"))
+        }
+        guard await registrationIPRateLimiter.allow(key: clientIP, now: now) else {
+            await recordTelemetry(
+                mode: .direct,
+                requestType: .nightlyRegister,
+                outcome: .rateLimited,
+                clientIdentifier: "tok:\(token)",
+                now: now
+            )
+            return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded"))
         }
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())
         do {

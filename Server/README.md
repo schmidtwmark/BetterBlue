@@ -87,6 +87,7 @@ You can run the Docker Compose setup above via Docker Desktop / OrbStack, **or**
    - `RAILWAY_RUN_UID=0` *(allows the container entrypoint to `chown /data` before dropping to the unprivileged `betterblue` user)*
    - `PUBLIC_URL=https://${{RAILWAY_PUBLIC_DOMAIN}}` *(optional — emits `betterblue://pair` URIs in logs and QR codes)*
    - `BETTERBLUE_BOOTSTRAP_TOKEN=${{secret(32)}}` *(optional — sets a known first-boot token instead of generating a random one)*
+   - `TRUSTED_PROXY_HOPS=1` *(Railway's edge proxy sets `X-Forwarded-For` to the client address; without this every client shares the edge's address for rate limiting — see [Running Behind a Reverse Proxy](#running-behind-a-reverse-proxy))*
 5. Generate a public domain under **Settings → Networking**, then open **Deploy Logs** to copy the first-boot `bb_pair_...` token.
 
 ---
@@ -106,6 +107,8 @@ fly logs
 ```
 
 Copy your `<app-name>.fly.dev` hostname and the one-time `bb_pair_...` token printed in `fly logs`.
+
+`fly.server.toml` sets `TRUSTED_PROXY_HOPS = "2"`: Fly's proxy appends the client address and then your app's own Fly IP to `X-Forwarded-For`, so the client is the second entry from the right (see [Running Behind a Reverse Proxy](#running-behind-a-reverse-proxy)).
 
 ---
 
@@ -156,6 +159,25 @@ docker compose -f Server/docker-compose.yml --profile own-apns up -d
 
 ---
 
+## Running Behind a Reverse Proxy
+
+Failed pairing and authentication attempts are rate limited per client address. By default that address is the TCP peer of the connection, and `X-Forwarded-For` / `X-Real-IP` are ignored, because any client can send them.
+
+If the server (or `BetterBluePushRelay`) only receives traffic through reverse proxies you control or trust, set `TRUSTED_PROXY_HOPS` to the number of `X-Forwarded-For` entries those proxies add. The server then uses the entry that many places from the right; anything further left was written by the client and is never used.
+
+| Setup | `TRUSTED_PROXY_HOPS` |
+| :--- | :--- |
+| Port published directly (Docker Compose on a LAN, native binary) | `0` *(default)* |
+| One reverse proxy that appends the client address (nginx with `$proxy_add_x_forwarded_for`, Caddy) | `1` |
+| Railway | `1` |
+| Fly.io | `2` *(set in `fly.server.toml`)* |
+
+Docker Desktop and other userland-proxy setups usually present every LAN client to the container as the gateway address, so they all share one rate-limit bucket and `TRUSTED_PROXY_HOPS` cannot help.
+
+Leaving it at `0` behind a proxy is safe but makes every client share the proxy's address, so failed pairing attempts from one client also slow down pairing for the others. Setting it higher than the real number of proxies lets clients choose their own rate-limit address, so only set it when every request reaches the server through those proxies.
+
+---
+
 ## Environment Variables Reference
 
 | Variable | Default | Description |
@@ -168,6 +190,7 @@ docker compose -f Server/docker-compose.yml --profile own-apns up -d
 | `BETTERBLUE_BOOTSTRAP_TOKEN` | *(auto-generated)* | Optional fixed one-time first-boot pairing token |
 | `BETTERBLUE_MASTER_KEY` | *(auto-generated in `/data`)* | Optional 32-byte base64 key for encrypting stored OEM credentials |
 | `BETTERBLUE_ACCOUNTS_JSON` | *(optional)* | Optional JSON array of accounts to seed on boot |
+| `TRUSTED_PROXY_HOPS` | `0` | Number of trusted reverse proxies whose `X-Forwarded-For` entries identify the client for rate limiting (see [Running Behind a Reverse Proxy](#running-behind-a-reverse-proxy)) |
 
 ---
 

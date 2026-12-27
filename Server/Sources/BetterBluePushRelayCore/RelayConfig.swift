@@ -11,6 +11,12 @@ public struct RelayConfig: Sendable {
     public let apnsEnvironment: String // "development" or "production"
     public let adminToken: String?
     public let tickIntervalSeconds: Int
+    /// Reverse proxies in front of the relay whose `X-Forwarded-For` entries are
+    /// trusted (`TRUSTED_PROXY_HOPS`). 0 keys rate limits on the TCP peer address.
+    public let trustedProxyHops: Int
+    /// Optional single-IP header overwritten by a trusted edge proxy
+    /// (`TRUSTED_CLIENT_IP_HEADER`, e.g. `X-Real-IP` on Railway). Ignored when nil.
+    public let trustedClientIPHeader: String?
 
     public init(
         host: String = "0.0.0.0",
@@ -22,7 +28,9 @@ public struct RelayConfig: Sendable {
         apnsBundleID: String = "com.markschmidt.BetterBlue",
         apnsEnvironment: String = "development",
         adminToken: String? = nil,
-        tickIntervalSeconds: Int = 60
+        tickIntervalSeconds: Int = 60,
+        trustedProxyHops: Int = 0,
+        trustedClientIPHeader: String? = nil
     ) {
         self.host = host
         self.port = port
@@ -34,6 +42,8 @@ public struct RelayConfig: Sendable {
         self.apnsEnvironment = apnsEnvironment
         self.adminToken = adminToken
         self.tickIntervalSeconds = tickIntervalSeconds
+        self.trustedProxyHops = max(0, trustedProxyHops)
+        self.trustedClientIPHeader = trustedClientIPHeader
     }
 
     public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> RelayConfig {
@@ -49,6 +59,11 @@ public struct RelayConfig: Sendable {
             : "development"
         let adminToken = env["ADMIN_TOKEN"].flatMap { $0.isEmpty ? nil : $0 }
         let tickSeconds = env["TICK_INTERVAL_SECONDS"].flatMap(Int.init).map { max(5, $0) } ?? 60
+        let trustedProxyHops = env["TRUSTED_PROXY_HOPS"].flatMap(Int.init) ?? 0
+        let trustedClientIPHeader = env["TRUSTED_CLIENT_IP_HEADER"].flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
 
         return RelayConfig(
             host: host,
@@ -60,7 +75,9 @@ public struct RelayConfig: Sendable {
             apnsBundleID: bundleID,
             apnsEnvironment: apnsEnv,
             adminToken: adminToken,
-            tickIntervalSeconds: tickSeconds
+            tickIntervalSeconds: tickSeconds,
+            trustedProxyHops: trustedProxyHops,
+            trustedClientIPHeader: trustedClientIPHeader
         )
     }
 
