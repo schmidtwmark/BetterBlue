@@ -19,6 +19,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>BetterBlue uses Face ID to authenticate vehicle actions run from Siri, Shortcuts, Widgets, and Control Center when authentication is enabled in Settings.</string>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
 	<true/>
 	<key>UIBackgroundModes</key>

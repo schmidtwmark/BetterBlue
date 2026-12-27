@@ -10,10 +10,89 @@ import ActivityKit
 #endif
 import AppIntents
 import BetterBlueKit
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
 import SwiftData
 import UniformTypeIdentifiers
 import UserNotifications
 import WidgetKit
+
+// MARK: - Dynamic Per-Action Intent Authentication
+
+/// Enforces the user's per-action authentication preference at runtime while
+/// keeping every intent's static `authenticationPolicy` at `.alwaysAllowed`
+/// (backwards-compatible with all existing Shortcuts, Widgets, and Controls).
+private enum IntentAuthenticationGate {
+    private enum AuthOutcome {
+        case authenticated
+        case notInteractive
+        case denied
+    }
+
+    @MainActor
+    static func authenticateIfNeeded<I: AppIntent>(
+        for action: IntentAuthAction,
+        intent: I
+    ) async throws {
+        guard AppSettings.liveRequiresIntentAuthentication(for: action) else {
+            return
+        }
+        let reason = "Authenticate to \(action.authReason)"
+        switch await evaluateLocalAuth(reason: reason) {
+        case .authenticated:
+            return
+        case .denied:
+            throw IntentError.authenticationRequired(action.displayName)
+        case .notInteractive:
+            do {
+                try await intent.continueInForeground(
+                    IntentDialog(stringLiteral: "Unlock your device to \(action.authReason)."),
+                    alwaysConfirm: false
+                )
+            } catch {
+                throw IntentError.authenticationRequired(action.displayName)
+            }
+            switch await evaluateLocalAuth(reason: reason) {
+            case .authenticated:
+                return
+            case .notInteractive, .denied:
+                throw IntentError.authenticationRequired(action.displayName)
+            }
+        }
+    }
+
+    private static func evaluateLocalAuth(reason: String) async -> AuthOutcome {
+        #if canImport(LocalAuthentication)
+        let context = LAContext()
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+            if let laError = policyError as? LAError, laError.code == .passcodeNotSet {
+                return .authenticated
+            }
+            return .notInteractive
+        }
+
+        do {
+            let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            return ok ? .authenticated : .denied
+        } catch let error as LAError {
+            switch error.code {
+            case .notInteractive:
+                return .notInteractive
+            case .passcodeNotSet:
+                return .authenticated
+            default:
+                return .denied
+            }
+        } catch {
+            return .denied
+        }
+        #else
+        return .authenticated
+        #endif
+    }
+}
 
 // MARK: - AppEnum Conformance for LiveActivityType
 
@@ -42,6 +121,7 @@ extension LiveActivityType: AppEnum {
 struct StopLiveActivityIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Live Activity"
     static let description = IntentDescription("Stop the current activity (climate or charging)")
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "VIN")
     var vin: String
@@ -62,6 +142,14 @@ struct StopLiveActivityIntent: LiveActivityIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         #if canImport(ActivityKit)
+        switch activityType {
+        case .climate:
+            try await IntentAuthenticationGate.authenticateIfNeeded(for: .stopClimate, intent: self)
+        case .charging:
+            try await IntentAuthenticationGate.authenticateIfNeeded(for: .stopCharge, intent: self)
+        case .debug, .command, .none:
+            break
+        }
         BBLogger.info(.intent, "StopLiveActivityIntent: Starting for VIN: \(vin), type: \(activityType)")
 
         // Find the existing activity (handles push-started cards whose VIN is in content state)
@@ -128,13 +216,14 @@ struct StopLiveActivityIntent: LiveActivityIntent {
 struct RefreshVehicleStatusIntent: AppIntent {
     static let title: LocalizedStringResource = "Refresh Vehicle Status"
     static let description = IntentDescription("Refresh the status of your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "The vehicle to refresh")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<VehicleEntity> & ProvidesDialog {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let modelContainer = try sharedBackgroundModelContainer()
         let context = ModelContext(modelContainer)
 
@@ -171,7 +260,7 @@ struct RefreshVehicleStatusIntent: AppIntent {
 struct GetVehicleStatusIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Vehicle Status"
     static let description = IntentDescription("Get the current status of your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "The vehicle to check")
     var vehicle: VehicleEntity
@@ -180,6 +269,7 @@ struct GetVehicleStatusIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<VehicleEntity> & ProvidesDialog {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let modelContainer = try sharedBackgroundModelContainer()
         let context = ModelContext(modelContainer)
 
@@ -275,13 +365,14 @@ private func fetchBBVehicle(forVin vin: String, context: ModelContext) throws ->
 struct IsVehiclePluggedInIntent: AppIntent {
     static let title: LocalizedStringResource = "Is Vehicle Plugged In"
     static let description = IntentDescription("Returns true if the vehicle's charging cable is connected.")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.evStatus?.pluggedIn ?? false)
@@ -291,13 +382,14 @@ struct IsVehiclePluggedInIntent: AppIntent {
 struct IsVehicleChargingIntent: AppIntent {
     static let title: LocalizedStringResource = "Is Vehicle Charging"
     static let description = IntentDescription("Returns true if the vehicle is actively drawing power.")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.evStatus?.charging ?? false)
@@ -307,13 +399,14 @@ struct IsVehicleChargingIntent: AppIntent {
 struct IsVehicleLockedIntent: AppIntent {
     static let title: LocalizedStringResource = "Is Vehicle Locked"
     static let description = IntentDescription("Returns true if the vehicle's doors are locked.")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.lockStatus == .locked)
@@ -323,13 +416,14 @@ struct IsVehicleLockedIntent: AppIntent {
 struct IsClimateOnIntent: AppIntent {
     static let title: LocalizedStringResource = "Is Climate Control On"
     static let description = IntentDescription("Returns true if climate control is currently running.")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         return .result(value: bbVehicle.climateStatus?.airControlOn ?? false)
@@ -339,13 +433,14 @@ struct IsClimateOnIntent: AppIntent {
 struct GetBatteryPercentageIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Battery Percentage"
     static let description = IntentDescription("Returns the EV battery percentage (0–100), or the fuel level for ICE vehicles.")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         // EV battery first; fall back to gas tank percentage for ICE.
@@ -362,13 +457,14 @@ struct GetBatteryPercentageIntent: AppIntent {
 struct GetVehicleRangeIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Vehicle Range"
     static let description = IntentDescription("Returns the formatted remaining range (e.g. \"218 mi\").")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         let unit = AppSettings.liveDistanceUnit()
@@ -387,13 +483,14 @@ struct GetVehicleRangeIntent: AppIntent {
 struct GetChargeTimeRemainingIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Charge Time Remaining"
     static let description = IntentDescription("Returns the minutes until the charge target is reached. Zero if not charging.")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle")
     var vehicle: VehicleEntity
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
         guard let ev = bbVehicle.evStatus, ev.charging else { return .result(value: 0) }
@@ -638,7 +735,7 @@ private func sendNotification(title: String, body: String) async {
 struct LockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Lock Vehicle"
     static let description = IntentDescription("Lock your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(
         title: "Vehicle",
@@ -651,6 +748,7 @@ struct LockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent 
         guard let vehicle else {
             throw IntentError.noVehicleSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .lock, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -686,7 +784,7 @@ struct LockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent 
 struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Unlock Vehicle"
     static let description = IntentDescription("Unlock your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(
         title: "Vehicle",
@@ -699,6 +797,7 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityInten
         guard let vehicle else {
             throw IntentError.noVehicleSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .unlock, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -731,7 +830,7 @@ struct UnlockVehicleControlIntent: ControlConfigurationIntent, LiveActivityInten
 struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Start Climate Control"
     static let description = IntentDescription("Start climate control for your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Preset", description: "The climate control preset to use")
     var preset: ClimatePresetEntity?
@@ -741,6 +840,7 @@ struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent
         guard let preset else {
             throw IntentError.noPresetSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .startClimate, intent: self)
 
         let presetId = preset.id
         let presetName = preset.presetName
@@ -787,7 +887,7 @@ struct StartClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent
 struct StopClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Climate Control"
     static let description = IntentDescription("Stop climate control for your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(
         title: "Vehicle",
@@ -800,6 +900,7 @@ struct StopClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent 
         guard let vehicle else {
             throw IntentError.noVehicleSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .stopClimate, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -832,7 +933,7 @@ struct StopClimateControlIntent: ControlConfigurationIntent, LiveActivityIntent 
 struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Start Charging"
     static let description = IntentDescription("Start charging for your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(
         title: "Vehicle",
@@ -845,6 +946,7 @@ struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent 
         guard let vehicle else {
             throw IntentError.noVehicleSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .startCharge, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -877,7 +979,7 @@ struct StartChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent 
 struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Charging"
     static let description = IntentDescription("Stop charging for your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(
         title: "Vehicle",
@@ -890,6 +992,7 @@ struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
         guard let vehicle else {
             throw IntentError.noVehicleSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .stopCharge, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -922,7 +1025,7 @@ struct StopChargeControlIntent: ControlConfigurationIntent, LiveActivityIntent {
 struct SetChargeLimitsIntent: AppIntent {
     static let title: LocalizedStringResource = "Set Charge Limits"
     static let description = IntentDescription("Set the AC and DC charge limits for your vehicle")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(
         title: "Vehicle",
@@ -956,6 +1059,7 @@ struct SetChargeLimitsIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .chargeSettings, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -985,7 +1089,7 @@ struct SetChargingScheduleIntent: AppIntent {
     static let description = IntentDescription(
         "Set when your vehicle's off-peak charging starts and stops. The rest of its charging schedule stays as it is."
     )
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "The vehicle whose off-peak hours to change")
     var vehicle: VehicleEntity
@@ -1004,6 +1108,7 @@ struct SetChargingScheduleIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .chargeSettings, intent: self)
         let vehicleName = vehicle.displayName
         let window = ChargingSchedule.OffPeakWindow(
             start: Self.timeOfDay(from: startTime),
@@ -1045,7 +1150,7 @@ struct RequestSurroundViewCaptureIntent: AppIntent {
     static let description = IntentDescription(
         "Ask your vehicle to take a fresh set of surround view photos, ready in a minute or two."
     )
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "The vehicle to photograph")
     var vehicle: VehicleEntity
@@ -1058,6 +1163,7 @@ struct RequestSurroundViewCaptureIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .surroundView, intent: self)
         let vehicleName = vehicle.displayName
 
         try await performVehicleActionWithVin(vehicle.vin) { bbVehicle, account, context in
@@ -1103,7 +1209,7 @@ struct RequestSurroundViewCaptureIntent: AppIntent {
 struct RequestSurroundViewControlIntent: ControlConfigurationIntent {
     static let title: LocalizedStringResource = "Request Surround View"
     static let description = IntentDescription("Ask your vehicle to take a fresh set of surround view photos")
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "Select the vehicle to photograph")
     var vehicle: VehicleEntity?
@@ -1113,6 +1219,7 @@ struct RequestSurroundViewControlIntent: ControlConfigurationIntent {
         guard let vehicle else {
             throw IntentError.noVehicleSelected
         }
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .surroundView, intent: self)
         let targetVin = vehicle.vin
         let vehicleName = vehicle.displayName
 
@@ -1194,7 +1301,7 @@ struct GetSurroundViewImageIntent: AppIntent {
     static let description = IntentDescription(
         "Get the most recent surround view image your vehicle uploaded, without taking a new one."
     )
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "The vehicle to read images from")
     var vehicle: VehicleEntity
@@ -1211,6 +1318,7 @@ struct GetSurroundViewImageIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<IntentFile> & ProvidesDialog {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .surroundView, intent: self)
         let vehicleName = vehicle.displayName
         var captures: [SurroundViewCapture] = []
 
@@ -1293,7 +1401,7 @@ struct GetDirectionsToVehicleIntent: AppIntent {
     static let description = IntentDescription(
         "Open directions to your vehicle's last known location in the maps app of your choice."
     )
-    static let openAppWhenRun: Bool = false
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
 
     @Parameter(title: "Vehicle", description: "The vehicle to navigate to")
     var vehicle: VehicleEntity
@@ -1309,6 +1417,7 @@ struct GetDirectionsToVehicleIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & OpensIntent {
+        try await IntentAuthenticationGate.authenticateIfNeeded(for: .statusAndRefresh, intent: self)
         let context = ModelContext(try sharedBackgroundModelContainer())
         let bbVehicle = try fetchBBVehicle(forVin: vehicle.vin, context: context)
 
@@ -1335,6 +1444,7 @@ enum IntentError: Swift.Error, LocalizedError {
     case noSurroundViewCaptures
     case locationUnavailable
     case chargingScheduleUnsupported
+    case authenticationRequired(String)
 
     var errorDescription: String? {
         switch self {
@@ -1359,6 +1469,8 @@ enum IntentError: Swift.Error, LocalizedError {
             "This vehicle hasn't reported a location yet — refresh its status and try again"
         case .chargingScheduleUnsupported:
             "Charging schedules aren't supported for this vehicle"
+        case let .authenticationRequired(action):
+            "Authentication is required to \(action.lowercased())"
         }
     }
 }

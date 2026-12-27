@@ -108,6 +108,67 @@ enum EfficiencyUnit: String, CaseIterable, Identifiable {
     }
 }
 
+/// Vehicle actions runnable from Siri, Shortcuts, Widgets, and Control Center
+/// that can individually require device authentication (Face ID / Touch ID / Passcode).
+/// Defaults to always allowed (empty set) so existing Shortcuts and controls
+/// keep working without reconfiguration.
+enum IntentAuthAction: String, CaseIterable, Identifiable, Sendable {
+    case unlock
+    case lock
+    case startClimate
+    case stopClimate
+    case startCharge
+    case stopCharge
+    case chargeSettings
+    case surroundView
+    case statusAndRefresh
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .unlock: "Unlock Vehicle"
+        case .lock: "Lock Vehicle"
+        case .startClimate: "Start Climate"
+        case .stopClimate: "Stop Climate"
+        case .startCharge: "Start Charging"
+        case .stopCharge: "Stop Charging"
+        case .chargeSettings: "Charge Limits & Schedule"
+        case .surroundView: "Surround View"
+        case .statusAndRefresh: "Status & Refresh"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .unlock: "lock.open.fill"
+        case .lock: "lock.fill"
+        case .startClimate: "fan.fill"
+        case .stopClimate: "fan.slash"
+        case .startCharge: "bolt.fill"
+        case .stopCharge: "bolt.slash.fill"
+        case .chargeSettings: "slider.horizontal.3"
+        case .surroundView: "camera.viewfinder"
+        case .statusAndRefresh: "arrow.clockwise"
+        }
+    }
+
+    /// Lowercase phrase used in Face ID / unlock prompts (e.g. "Authenticate to unlock your vehicle").
+    var authReason: String {
+        switch self {
+        case .unlock: "unlock your vehicle"
+        case .lock: "lock your vehicle"
+        case .startClimate: "start climate control"
+        case .stopClimate: "stop climate control"
+        case .startCharge: "start charging"
+        case .stopCharge: "stop charging"
+        case .chargeSettings: "change charging settings"
+        case .surroundView: "access surround view"
+        case .statusAndRefresh: "check or refresh vehicle status"
+        }
+    }
+}
+
 enum WidgetRefreshInterval: Int, CaseIterable {
     case oneHour = 1
     case twoHours = 2
@@ -214,6 +275,7 @@ class AppSettings {
     private let liveActivitiesEnabledKey = "LiveActivitiesEnabled"
     private let nightlyChargeCheckEnabledKey = "NightlyChargeCheckEnabled"
     private let nightlyChargeCheckMinutesKey = "NightlyChargeCheckMinutes"
+    private let intentAuthRequiredActionsKey = "IntentAuthRequiredActions"
 
     var preferredDistanceUnit: Distance.Units {
         didSet {
@@ -279,6 +341,15 @@ class AppSettings {
     nonisolated private static let notificationsEnabledKey = "NotificationsEnabled"
     nonisolated private static let debugModeEnabledKey = "DebugModeEnabled"
     nonisolated private static let liveActivitiesEnabledKey = "LiveActivitiesEnabled"
+    nonisolated private static let intentAuthRequiredActionsKey = "IntentAuthRequiredActions"
+
+    nonisolated static func liveRequiresIntentAuthentication(for action: IntentAuthAction) -> Bool {
+        guard let defaults = UserDefaults(suiteName: appGroupSuiteName),
+              let rawList = defaults.stringArray(forKey: intentAuthRequiredActionsKey) else {
+            return false
+        }
+        return rawList.contains(action.rawValue)
+    }
 
     nonisolated static func liveNotificationsEnabled() -> Bool {
         guard let defaults = UserDefaults(suiteName: appGroupSuiteName) else { return false }
@@ -433,6 +504,44 @@ class AppSettings {
         }
     }
 
+    /// Actions that require device authentication (Face ID / Touch ID / Passcode)
+    /// when invoked from Siri, Shortcuts, Widgets, or Control Center.
+    /// Empty by default (always allow).
+    var intentAuthRequiredActions: Set<IntentAuthAction> {
+        didSet {
+            let sorted = intentAuthRequiredActions.map(\.rawValue).sorted()
+            userDefaults.set(sorted, forKey: intentAuthRequiredActionsKey)
+            guard !isApplyingExternalSync else { return }
+            syncStore.setString(sorted.joined(separator: ","), forKey: intentAuthRequiredActionsKey)
+            syncStore.performSync()
+        }
+    }
+
+    func requiresIntentAuthentication(for action: IntentAuthAction) -> Bool {
+        intentAuthRequiredActions.contains(action)
+    }
+
+    func setRequiresIntentAuthentication(_ required: Bool, for action: IntentAuthAction) {
+        if required {
+            intentAuthRequiredActions.insert(action)
+        } else {
+            intentAuthRequiredActions.remove(action)
+        }
+    }
+
+    var allIntentsRequireAuthentication: Bool {
+        intentAuthRequiredActions.count == IntentAuthAction.allCases.count
+    }
+
+    func setAllIntentsRequireAuthentication(_ required: Bool) {
+        intentAuthRequiredActions = required ? Set(IntentAuthAction.allCases) : []
+    }
+
+    private nonisolated static func parseIntentAuthActions(from rawCSV: String) -> Set<IntentAuthAction> {
+        guard !rawCSV.isEmpty else { return [] }
+        return Set(rawCSV.split(separator: ",").compactMap { IntentAuthAction(rawValue: String($0)) })
+    }
+
     private init() {
         #if targetEnvironment(simulator)
             isSimulator = true
@@ -495,6 +604,14 @@ class AppSettings {
         nightlyChargeCheckEnabled = userDefaults.bool(forKey: nightlyChargeCheckEnabledKey)
         nightlyChargeCheckMinutes = userDefaults.object(forKey: nightlyChargeCheckMinutesKey) as? Int
 
+        if let storedActions = userDefaults.stringArray(forKey: intentAuthRequiredActionsKey) {
+            intentAuthRequiredActions = Set(storedActions.compactMap(IntentAuthAction.init(rawValue:)))
+        } else if let syncedCSV = syncStore.string(forKey: intentAuthRequiredActionsKey) {
+            intentAuthRequiredActions = Self.parseIntentAuthActions(from: syncedCSV)
+        } else {
+            intentAuthRequiredActions = []
+        }
+
         // Start sync store and listen for changes from other devices
         syncStore.performSync()
 
@@ -550,6 +667,14 @@ class AppSettings {
            let unit = EfficiencyUnit(rawValue: value),
            unit != efficiencyUnitChoice {
             efficiencyUnitChoice = unit
+        }
+
+        if changedKeys.contains(intentAuthRequiredActionsKey),
+           let csv = syncStore.string(forKey: intentAuthRequiredActionsKey) {
+            let parsed = Self.parseIntentAuthActions(from: csv)
+            if parsed != intentAuthRequiredActions {
+                intentAuthRequiredActions = parsed
+            }
         }
 
         if needsWidgetReload {

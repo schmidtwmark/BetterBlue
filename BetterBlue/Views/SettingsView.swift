@@ -77,6 +77,13 @@ struct SettingsView: View {
         Task { await LiveActivityManager.shared.syncNightlyCheck() }
     }
 
+    private var intentAuthSummary: String {
+        let count = appSettings.intentAuthRequiredActions.count
+        if count == 0 { return "Off" }
+        if count == IntentAuthAction.allCases.count { return "All" }
+        return "\(count) of \(IntentAuthAction.allCases.count)"
+    }
+
     var body: some View {
         NavigationView {
             List {
@@ -155,6 +162,16 @@ struct SettingsView: View {
                         }
                     }
                     Toggle("Widget Notifications", isOn: $appSettings.notificationsEnabled)
+                    NavigationLink {
+                        IntentAuthenticationSettingsView()
+                    } label: {
+                        HStack {
+                            Text("Action Authentication")
+                            Spacer()
+                            Text(intentAuthSummary)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle(isOn: $appSettings.liveActivitiesEnabled) {
                         HStack(spacing: 6) {
                             Text("Live Activities")
@@ -704,6 +721,68 @@ private struct LiveActivitiesInfoSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct IntentAuthenticationSettingsView: View {
+    @State private var appSettings = AppSettings.shared
+
+    private var allActionsBinding: Binding<Bool> {
+        Binding(
+            get: { appSettings.allIntentsRequireAuthentication },
+            set: { appSettings.setAllIntentsRequireAuthentication($0) }
+        )
+    }
+
+    private func actionBinding(_ action: IntentAuthAction) -> Binding<Bool> {
+        Binding(
+            get: { appSettings.requiresIntentAuthentication(for: action) },
+            set: { appSettings.setRequiresIntentAuthentication($0, for: action) }
+        )
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Require Authentication for All", isOn: allActionsBinding)
+            } footer: {
+                Text(
+                    "When enabled for an action, Face ID, Touch ID, or your device passcode is required before running it from Siri, Shortcuts, Widgets, or Control Center. Existing shortcuts and controls continue to work without recreating them."
+                )
+            }
+
+            Section("Vehicle Access") {
+                actionRow(.unlock)
+                actionRow(.lock)
+            }
+
+            Section("Climate & Charging") {
+                actionRow(.startClimate)
+                actionRow(.stopClimate)
+                actionRow(.startCharge)
+                actionRow(.stopCharge)
+                actionRow(.chargeSettings)
+            }
+
+            Section {
+                actionRow(.surroundView)
+                actionRow(.statusAndRefresh)
+            } header: {
+                Text("Other Actions")
+            } footer: {
+                Text(
+                    "Unattended Shortcuts automations running while your device is locked will not execute actions that require authentication."
+                )
+            }
+        }
+        .navigationTitle("Action Authentication")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func actionRow(_ action: IntentAuthAction) -> some View {
+        Toggle(isOn: actionBinding(action)) {
+            Label(action.displayName, systemImage: action.systemImage)
         }
     }
 }
