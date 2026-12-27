@@ -998,7 +998,7 @@ struct PersistentVehicleSheet: View {
                 SheetTitle(
                     name: bbVehicle.displayName,
                     updated: bbVehicle.lastUpdated.map { formatLastUpdated($0) },
-                    isDriving: bbVehicle.isDriving
+                    isDriving: bbVehicle.accessoryOn
                 )
                 Spacer(minLength: 0)
                 CircularIconButton(
@@ -2088,40 +2088,45 @@ private struct ControlsSizingTemplate: View {
 
 // MARK: - Header title
 
-/// Vehicle name over its "last updated" line, with an optional live
-/// Driving badge beside the name when ignition/accessory power is active.
+/// Vehicle name over its "last updated" line, appending "• Driving" or
+/// "• Parked" when the vehicle reports ignition/accessory power.
 private struct SheetTitle: View {
     let name: String
     let updated: String?
-    var isDriving: Bool = false
+    /// `nil` when the region doesn't report ignition state, `true` when
+    /// driving, `false` when parked.
+    var isDriving: Bool? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Text(name)
-                    .font(.title2)
-                    .fontWeight(.bold)
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                if isDriving {
-                    HStack(spacing: 4) {
-                        Image(systemName: "steeringwheel")
-                            .font(.caption2)
-                        Text("Driving")
-                            .font(.caption2)
-                            .fontWeight(.semibold)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.blue.opacity(0.16), in: Capsule())
-                    .foregroundStyle(.blue)
-                }
-            }
-            if let updated {
-                Text(updated)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Text(name)
+                .font(.title2)
+                .fontWeight(.bold)
+                .foregroundColor(.primary)
+                .lineLimit(1)
+            subtitleView
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleView: some View {
+        switch (updated, isDriving) {
+        case let (time?, true):
+            Text("\(time) • \(Text("Driving").foregroundStyle(.blue).fontWeight(.medium))")
+        case let (time?, false):
+            Text("\(time) • Parked")
+        case let (time?, nil):
+            Text(time)
+        case (nil, true):
+            Text("Driving")
+                .foregroundStyle(.blue)
+                .fontWeight(.medium)
+        case (nil, false):
+            Text("Parked")
+        case (nil, nil):
+            EmptyView()
         }
     }
 }
