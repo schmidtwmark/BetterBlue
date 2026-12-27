@@ -748,7 +748,7 @@ private struct IntentAuthenticationSettingsView: View {
                 Toggle("Require Authentication for All", isOn: allActionsBinding)
             } footer: {
                 Text(
-                    "When enabled for an action, Face ID, Touch ID, or your device passcode is required before running it from Siri, Shortcuts, Widgets, or Control Center. Existing shortcuts and controls continue to work without recreating them."
+                    "When enabled for an action, Face ID, Touch ID, or your device passcode is required before running it from Siri, Shortcuts, Widgets, or Control Center."
                 )
             }
 
