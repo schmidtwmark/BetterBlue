@@ -1182,4 +1182,70 @@ struct BetterBlueServerTests {
         #expect(pushesAfterEnd[5].event == .end)
         #expect(pushesAfterEnd[5].priority == 10)
     }
+
+    @Test("Climate Live Activity auto-dismisses when driving, moving >150m, or past 15 minutes")
+    func testClimateAutoDismissesWhenDriving() throws {
+        let parked = VehicleStatus.Location(latitude: 37.7749, longitude: -122.4194)
+        let moved220m = VehicleStatus.Location(latitude: 37.7769, longitude: -122.4194)
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let remoteClimate = VehicleStatus(
+            vin: "TESTVIN0000000001",
+            location: parked,
+            lockStatus: .locked,
+            climateStatus: .init(defrostOn: false, airControlOn: true, steeringWheelHeatingOn: false, temperature: .init(value: 72, units: .fahrenheit)),
+            engineOn: true,
+            accessoryOn: false,
+            remoteIgnition: true
+        )
+        #expect(LiveActivityEngine.isStillActive(
+            activityType: "climate",
+            status: remoteClimate,
+            startedAt: startedAt,
+            startLocation: parked,
+            now: startedAt.addingTimeInterval(300)
+        ) == true)
+
+        // Driving detected via accessoryOn = true (even while airControlOn stays true)
+        var drivingByAcc = remoteClimate
+        drivingByAcc.accessoryOn = true
+        #expect(LiveActivityEngine.isStillActive(
+            activityType: "climate",
+            status: drivingByAcc,
+            startedAt: startedAt,
+            startLocation: parked,
+            now: startedAt.addingTimeInterval(300)
+        ) == false)
+
+        // Driving detected via engineOn = true && remoteIgnition = false
+        var drivingByIgnition = remoteClimate
+        drivingByIgnition.remoteIgnition = false
+        #expect(LiveActivityEngine.isStillActive(
+            activityType: "climate",
+            status: drivingByIgnition,
+            startedAt: startedAt,
+            startLocation: parked,
+            now: startedAt.addingTimeInterval(300)
+        ) == false)
+
+        // Driving detected via >150m GPS displacement
+        var movedStatus = remoteClimate
+        movedStatus.location = moved220m
+        #expect(LiveActivityEngine.isStillActive(
+            activityType: "climate",
+            status: movedStatus,
+            startedAt: startedAt,
+            startLocation: parked,
+            now: startedAt.addingTimeInterval(300)
+        ) == false)
+
+        // Hard 15-minute remote climate cap
+        #expect(LiveActivityEngine.isStillActive(
+            activityType: "climate",
+            status: remoteClimate,
+            startedAt: startedAt,
+            startLocation: parked,
+            now: startedAt.addingTimeInterval(15 * 60)
+        ) == false)
+    }
 }

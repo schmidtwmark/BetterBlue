@@ -323,14 +323,36 @@ final class LiveActivityManager {
     /// "charging" status can't keep the wakeup-push loop alive forever (#88).
     /// Set well beyond any realistic charge session (~24h at one wakeup/minute).
     private static let maxWakeups = 1440
+    /// Remote climate auto-stops after ~10 min; dismiss any climate Live Activity
+    /// still running past 15 min or once the vehicle is driving.
+    nonisolated private static let climateMaxLifetimeSeconds: TimeInterval = 15 * 60
+    nonisolated private static let climateDrivingDistanceMeters: Double = 150
+    private var climateStartLocationByVIN: [String: VehicleStatus.Location] = [:]
 
-    nonisolated static func isStillLive(activityType: LiveActivityType, status: VehicleStatus) -> Bool {
+    nonisolated static func isStillLive(
+        activityType: LiveActivityType,
+        status: VehicleStatus,
+        startedAt: Date? = nil,
+        startLocation: VehicleStatus.Location? = nil,
+        now: Date = Date()
+    ) -> Bool {
         switch activityType {
         case .charging:
             // Waiting for the schedule keeps a charging card: the charge
             // is coming, and the card says when.
             return status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true
-        case .climate: return status.climateStatus.airControlOn
+        case .climate:
+            guard status.climateStatus.airControlOn else { return false }
+            if status.isDriving { return false }
+            if let startLocation,
+               let moved = VehicleStatus.distanceMeters(from: startLocation, to: status.location),
+               moved > Self.climateDrivingDistanceMeters {
+                return false
+            }
+            if let startedAt, now.timeIntervalSince(startedAt) >= Self.climateMaxLifetimeSeconds {
+                return false
+            }
+            return true
         case .debug: return true // manually controlled; never auto-end
         case .command: return false // transient; managed by beginCommandProgress/finishCommandProgress
         case .none: return false
@@ -349,7 +371,13 @@ final class LiveActivityManager {
         }
 
         let state = activity.content.state.resolved()
-        let stillLive = Self.isStillLive(activityType: state.activityType, status: status)
+        let startLocation = climateStartLocationByVIN[vehicle.vin]
+        let stillLive = Self.isStillLive(
+            activityType: state.activityType,
+            status: status,
+            startedAt: state.startedAt,
+            startLocation: startLocation
+        )
 
         guard stillLive else {
             await retireActivity(forVIN: vehicle.vin, vehicleId: vehicle.id, reason: "vehicle no longer in activity state")
@@ -554,11 +582,26 @@ final class LiveActivityManager {
         var type: LiveActivityType = .none
         let isPendingClimateCommand = existingType == .climate && commandPollTasksByVIN[vehicle.vin] != nil
 
+        if existingType == .climate,
+           climateStartLocationByVIN[vehicle.vin] == nil,
+           let initialLoc = existingState?.status.location,
+           initialLoc.hasCoordinates {
+            climateStartLocationByVIN[vehicle.vin] = initialLoc
+        }
+
         if vehicle.debugLiveActivity {
             type = .debug
-        } else if existingType == .climate && (status.climateStatus.airControlOn || isPendingClimateCommand) {
+        } else if existingType == .climate && (
+            isPendingClimateCommand || Self.isStillLive(
+                activityType: .climate,
+                status: status,
+                startedAt: existingState?.startedAt,
+                startLocation: climateStartLocationByVIN[vehicle.vin]
+            )
+        ) {
             // Keep a user-initiated climate Live Activity in front even when the car
-            // is plugged in and drawing shore power / waiting on a charge schedule.
+            // is plugged in and drawing shore power / waiting on a charge schedule,
+            // unless the vehicle has started driving or remote climate has elapsed.
             type = .climate
         } else if status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true {
             // Waiting for the schedule gets the charging card too, showing
@@ -569,6 +612,7 @@ final class LiveActivityManager {
         if type != .none {
             startOrUpdateActivity(for: vehicle, status: status, type: type)
         } else {
+            climateStartLocationByVIN.removeValue(forKey: vehicle.vin)
             endActivity(for: vehicle)
         }
         #endif
@@ -659,6 +703,9 @@ final class LiveActivityManager {
 
         let vin = vehicle.vin
         let vehicleId = vehicle.id
+        if type == .climate, status.location.hasCoordinates {
+            climateStartLocationByVIN[vin] = status.location
+        }
 
         startOrUpdateActivity(
             for: vehicle,

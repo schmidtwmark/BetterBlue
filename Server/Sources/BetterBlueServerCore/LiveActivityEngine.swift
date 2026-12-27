@@ -132,6 +132,18 @@ public actor LiveActivityEngine {
     /// periodic polls (especially 45s climate checks where SwiftUI already runs the
     /// countdown locally) don't waste APNs Live Activity budget.
     private var lastPushedFingerprintByToken: [String: DisplayFingerprint] = [:]
+    /// Initial parked location captured when a climate Live Activity starts so
+    /// periodic polls can detect when the user drives away even if the automaker
+    /// keeps reporting `airCtrlOn: true` (e.g. cabin HVAC on while driving).
+    private var climateStartLocationByToken: [String: VehicleStatus.Location] = [:]
+
+    /// Hyundai/Kia/Genesis remote climate auto-stops after ~10 minutes. Any
+    /// climate Live Activity still active past 15 minutes is either stale or
+    /// reflecting cabin HVAC while driving.
+    public static let climateMaxLifetimeSeconds: TimeInterval = 15 * 60
+    /// Distance in meters from the parked start location that indicates the
+    /// vehicle is being driven.
+    public static let climateDrivingDistanceMeters: Double = 150
 
     private struct DisplayFingerprint: Equatable {
         let activityType: String
@@ -746,6 +758,7 @@ public actor LiveActivityEngine {
             // Expire registrations older than 8 hours (ActivityKit maximum)
             if now.timeIntervalSince(reg.startedAt) >= 8 * 3600 {
                 lastPushedFingerprintByToken.removeValue(forKey: reg.pushToken)
+                climateStartLocationByToken.removeValue(forKey: reg.pushToken)
                 try? await store.deleteLiveActivity(pushToken: reg.pushToken)
                 logger.info("Expired 8h Live Activity registration for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8))")
                 ended += 1
@@ -753,6 +766,12 @@ public actor LiveActivityEngine {
             }
 
             let vehicleSummary = try? await store.getVehicle(vin: reg.vin)
+            if reg.activityType == "climate",
+               climateStartLocationByToken[reg.pushToken] == nil,
+               let cachedLoc = vehicleSummary?.cachedStatus?.location,
+               cachedLoc.hasCoordinates {
+                climateStartLocationByToken[reg.pushToken] = cachedLoc
+            }
             let interval = Self.pollIntervalSeconds(
                 activityType: reg.activityType,
                 lastStatus: vehicleSummary?.cachedStatus
@@ -770,7 +789,19 @@ public actor LiveActivityEngine {
                     bypassLocalTTL: true,
                     now: now
                 )
-                var stillActive = Self.isStillActive(activityType: reg.activityType, status: status)
+                if reg.activityType == "climate",
+                   climateStartLocationByToken[reg.pushToken] == nil,
+                   status.location.hasCoordinates {
+                    climateStartLocationByToken[reg.pushToken] = status.location
+                }
+                let climateStartLoc = climateStartLocationByToken[reg.pushToken]
+                var stillActive = Self.isStillActive(
+                    activityType: reg.activityType,
+                    status: status,
+                    startedAt: reg.startedAt,
+                    startLocation: climateStartLoc,
+                    now: now
+                )
 
                 if !stillActive && reg.activityType == "charging" {
                     logger.info("Cached status shows charging stopped for \(reg.vin.prefix(8)); confirming live")
@@ -781,7 +812,13 @@ public actor LiveActivityEngine {
                         now: now
                     ) {
                         status = liveStatus
-                        stillActive = Self.isStillActive(activityType: reg.activityType, status: status)
+                        stillActive = Self.isStillActive(
+                            activityType: reg.activityType,
+                            status: status,
+                            startedAt: reg.startedAt,
+                            startLocation: climateStartLoc,
+                            now: now
+                        )
                     }
                 }
 
@@ -816,12 +853,15 @@ public actor LiveActivityEngine {
                 // Routine periodic ticks use APNs priority 5 so they don't exhaust
                 // iOS's strict high-priority Live Activity budget; ending an activity
                 // uses priority 10 so the card dismisses promptly.
+                let endDismissal: Date? = stillActive
+                    ? nil
+                    : (reg.activityType == "climate" ? now : now.addingTimeInterval(60))
                 let result = try await pushEncrypted(
                     pushToken: reg.pushToken,
                     event: event,
                     payload: payload,
                     staleDate: stillActive ? now.addingTimeInterval(staleInterval) : nil,
-                    dismissalDate: stillActive ? nil : now.addingTimeInterval(60),
+                    dismissalDate: endDismissal,
                     priority: stillActive ? 5 : 10
                 )
 
@@ -840,12 +880,15 @@ public actor LiveActivityEngine {
                         logger.info("Pushed Live Activity update #\(nextWakeupCount) for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): soc=\(socDesc) power=\(powerDesc) range=\(rangeDesc) charging=\(status.evStatus?.charging ?? false) sync=\(syncDesc) nextPoll=\(Int(nextInterval))s")
                     } else {
                         lastPushedFingerprintByToken.removeValue(forKey: reg.pushToken)
+                        climateStartLocationByToken.removeValue(forKey: reg.pushToken)
                         try? await store.deleteLiveActivity(pushToken: reg.pushToken)
                         ended += 1
-                        logger.info("Ended Live Activity for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): soc=\(socDesc) power=\(powerDesc) sync=\(syncDesc) charging=false")
+                        let moved = climateStartLoc.flatMap { VehicleStatus.distanceMeters(from: $0, to: status.location) }.map { "\(Int($0))m" } ?? "n/a"
+                        logger.info("Ended Live Activity (\(reg.activityType)) for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): airCtrl=\(status.climateStatus.airControlOn) driving=\(status.isDriving) moved=\(moved) soc=\(socDesc) sync=\(syncDesc)")
                     }
                 case .invalidToken(let reason):
                     lastPushedFingerprintByToken.removeValue(forKey: reg.pushToken)
+                    climateStartLocationByToken.removeValue(forKey: reg.pushToken)
                     try? await store.deleteLiveActivity(pushToken: reg.pushToken)
                     removedInvalid += 1
                     logger.warning("Removed invalid Live Activity token for \(reg.vin.prefix(8)) device=\(reg.deviceId.uuidString.prefix(8)): \(reason)")
@@ -1074,12 +1117,28 @@ public actor LiveActivityEngine {
         return max(base * 3.5, 180)
     }
 
-    public static func isStillActive(activityType: String, status: VehicleStatus) -> Bool {
+    public static func isStillActive(
+        activityType: String,
+        status: VehicleStatus,
+        startedAt: Date? = nil,
+        startLocation: VehicleStatus.Location? = nil,
+        now: Date = Date()
+    ) -> Bool {
         switch activityType {
         case "charging":
             return status.evStatus?.charging == true || status.evStatus?.isWaitingForScheduledCharge == true
         case "climate":
-            return status.climateStatus.airControlOn
+            guard status.climateStatus.airControlOn else { return false }
+            if status.isDriving { return false }
+            if let startLocation,
+               let moved = VehicleStatus.distanceMeters(from: startLocation, to: status.location),
+               moved > Self.climateDrivingDistanceMeters {
+                return false
+            }
+            if let startedAt, now.timeIntervalSince(startedAt) >= Self.climateMaxLifetimeSeconds {
+                return false
+            }
+            return true
         case "debug":
             return true
         default:
