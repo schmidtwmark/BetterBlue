@@ -358,6 +358,116 @@ struct BetterBlueServerTests {
         }
     }
 
+    @Test("Revoking a device stops its Live Activity pushes, pending invites, and delayed-job pushes")
+    func revocationTakesEffectImmediately() async throws {
+        let vin = "KM8KRDDF0PU123456"
+        let harness = try await makeTestHarness(vin: vin)
+        _ = try await harness.oem.upsertAccount(AccountUpsertRequest(
+            id: harness.accountId,
+            brand: .hyundai,
+            region: .usa,
+            username: "u@example.com",
+            password: "pw",
+            pin: "1234"
+        ))
+        _ = try await harness.oem.refreshVehicles(forAccount: harness.accountId)
+
+        let keeperPair = try await harness.auth.pair(
+            request: PairRequest(token: "bb_pair_testbootstrap1234567890"),
+            clientIP: "127.0.0.1",
+            accounts: []
+        )
+        let keeper = try await harness.auth.authenticate(bearerToken: keeperPair.deviceToken, clientIP: "127.0.0.1")
+        let invite = try await harness.auth.createInvite(forDevice: keeper)
+        let revokedPair = try await harness.auth.pair(
+            request: PairRequest(token: invite.inviteToken),
+            clientIP: "127.0.0.1",
+            accounts: []
+        )
+        let revoked = try await harness.auth.authenticate(bearerToken: revokedPair.deviceToken, clientIP: "127.0.0.1")
+
+        let revokedToken = String(repeating: "e", count: 64)
+        let t0 = Date(timeIntervalSince1970: 1_797_300_000)
+        try await harness.liveActivity.registerTokens(
+            deviceId: keeper.id,
+            request: LiveActivityTokenRegisterRequest(vin: vin, activityType: "charging", pushToken: validLiveToken),
+            now: t0
+        )
+        try await harness.liveActivity.registerTokens(
+            deviceId: revoked.id,
+            request: LiveActivityTokenRegisterRequest(
+                vin: vin,
+                activityType: "charging",
+                pushToken: revokedToken,
+                pushToStartToken: String(repeating: "f", count: 64)
+            ),
+            now: t0
+        )
+        // Minted by the device before it was revoked, not yet redeemed.
+        let pendingInvite = try await harness.auth.createInvite(forDevice: revoked)
+        let job = try await harness.jobs.schedule(
+            vin: vin,
+            request: DelayedCommandRequest(
+                command: VehicleCommandDTO(action: .lock),
+                delaySeconds: 60,
+                liveActivityPushToken: revokedToken
+            ),
+            now: t0
+        )
+
+        // An in-flight command confirmation loop for the device (the loop's display delays keep it
+        // alive well past this test body).
+        try await harness.liveActivity.registerTokens(
+            deviceId: revoked.id,
+            request: LiveActivityTokenRegisterRequest(
+                vin: vin,
+                activityType: "charging",
+                pushToken: String(repeating: "d", count: 64),
+                pendingCommand: "lock"
+            ),
+            now: t0
+        )
+        #expect(await harness.liveActivity.commandConfirmationCount(forDeviceId: revoked.id) == 1)
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: revoked.id) == 1)
+        #expect(try await harness.store.storedPushToStartToken(deviceId: revoked.id) != nil)
+
+        #expect(try await harness.auth.revokeDevice(id: revoked.id))
+        await harness.liveActivity.cancelCommandConfirmations(forDeviceId: revoked.id)
+        #expect(await harness.liveActivity.commandConfirmationCount(forDeviceId: revoked.id) == 0)
+
+        // Stored rows themselves are gone, not just filtered out of the lists.
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: revoked.id) == 0)
+        #expect(try await harness.store.storedPushToStartToken(deviceId: revoked.id) == nil)
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: keeper.id) == 1)
+
+        #expect(try await harness.store.listLiveActivities().map(\.pushToken) == [validLiveToken])
+        #expect(try await harness.store.listLiveActivities(vin: vin).map(\.pushToken) == [validLiveToken])
+        #expect(try await harness.store.allPushToStartTokens().isEmpty)
+        #expect(try await harness.store.getDelayedJob(id: job.id)?.liveActivityPushToken == nil)
+        await #expect(throws: AuthError.invalidToken) {
+            _ = try await harness.auth.pair(
+                request: PairRequest(token: pendingInvite.inviteToken),
+                clientIP: "127.0.0.1",
+                accounts: []
+            )
+        }
+
+        // A registration that lands after revocation (a request authenticated just before it,
+        // or an in-flight command confirmation finishing) must stay inert.
+        try await harness.liveActivity.registerTokens(
+            deviceId: revoked.id,
+            request: LiveActivityTokenRegisterRequest(vin: vin, activityType: "charging", pushToken: revokedToken),
+            now: t0
+        )
+        #expect(try await harness.store.listLiveActivities().map(\.pushToken) == [validLiveToken])
+        #expect(try await harness.store.storedLiveActivityCount(deviceId: revoked.id) == 0)
+
+        _ = await harness.liveActivity.tick(now: t0)
+        let pushedTokens = await harness.relay.pushes.compactMap(\.pushToken)
+        #expect(pushedTokens.contains(validLiveToken))
+        #expect(!pushedTokens.contains(revokedToken))
+    }
+
     @Test("Accounts, MFA passthrough, vehicles, commands, trips, and surround view proxy end-to-end")
     func oemProxyAndMFAFlow() async throws {
         let vin = "KM8KRDDF0PU123456"

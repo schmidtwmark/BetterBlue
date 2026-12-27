@@ -73,6 +73,9 @@ public enum ServerRouter {
                     return jsonResponse(status: .badRequest, body: ServerAPIErrorResponse(error: "Invalid device id"))
                 }
                 let revoked = try await auth.revokeDevice(id: id)
+                if revoked {
+                    await liveActivity.cancelCommandConfirmations(forDeviceId: id)
+                }
                 guard revoked else {
                     return jsonResponse(status: .notFound, body: ServerAPIErrorResponse(error: "Device not found"))
                 }

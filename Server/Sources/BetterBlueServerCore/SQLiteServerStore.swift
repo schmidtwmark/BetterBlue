@@ -274,9 +274,35 @@ public actor SQLiteServerStore {
         try stepDone(stmt)
         let revoked = sqlite3_changes(db) > 0
         if revoked {
+            // Best-effort cleanup: the Live Activity, push-to-start and widget list queries
+            // and `consumeInvite` filter on `revoked_at` whether or not this succeeds.
             try? deleteWidgetTokens(forDeviceId: id)
+            try? deleteLiveActivityState(forDeviceId: id)
         }
         return revoked
+    }
+
+    /// Drops the Live Activity tokens of a revoked device so nothing is pushed to it again.
+    private func deleteLiveActivityState(forDeviceId deviceId: UUID) throws {
+        // Delayed jobs carry no device id; detach the ones that target this device's
+        // registered Live Activity tokens before those registrations are deleted.
+        let detachJobs = try prepare("""
+            UPDATE delayed_jobs SET live_activity_push_token = NULL
+            WHERE status IN ('pending', 'executing')
+              AND live_activity_push_token IN (
+                  SELECT push_token FROM live_activity_registrations WHERE device_id = ?
+              );
+            """)
+        defer { sqlite3_finalize(detachJobs) }
+        bindText(detachJobs, 1, deviceId.uuidString)
+        try stepDone(detachJobs)
+
+        let deleteRegistrations = try prepare("DELETE FROM live_activity_registrations WHERE device_id = ?;")
+        defer { sqlite3_finalize(deleteRegistrations) }
+        bindText(deleteRegistrations, 1, deviceId.uuidString)
+        try stepDone(deleteRegistrations)
+
+        try clearDevicePushToStartToken(deviceId: deviceId)
     }
 
     public func setDevicePushToStartToken(deviceId: UUID, token: String) throws {
@@ -292,6 +318,24 @@ public actor SQLiteServerStore {
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, deviceId.uuidString)
         try stepDone(stmt)
+    }
+
+    /// Raw stored push-to-start token for a device, regardless of revocation (cleanup checks).
+    public func storedPushToStartToken(deviceId: UUID) throws -> String? {
+        let stmt = try prepare("SELECT push_to_start_token FROM devices WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, deviceId.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return columnText(stmt, 0)
+    }
+
+    /// Raw count of stored Live Activity rows for a device, regardless of revocation (cleanup checks).
+    public func storedLiveActivityCount(deviceId: UUID) throws -> Int {
+        let stmt = try prepare("SELECT COUNT(*) FROM live_activity_registrations WHERE device_id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, deviceId.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
     }
 
     public func allPushToStartTokens() throws -> [(deviceId: UUID, token: String)] {
@@ -323,12 +367,14 @@ public actor SQLiteServerStore {
         try stepDone(stmt)
     }
 
-    /// Atomically consumes a valid, unexpired, unconsumed invite token.
+    /// Atomically consumes a valid, unexpired, unconsumed invite token whose
+    /// creating device has not been revoked.
     public func consumeInvite(tokenHash: String, now: Date = Date()) throws -> Bool {
         let stmt = try prepare("""
             UPDATE invites
             SET consumed_at = ?
-            WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?;
+            WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+              AND created_by_device_id IN (SELECT id FROM devices WHERE revoked_at IS NULL);
             """)
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970)
@@ -559,6 +605,8 @@ public actor SQLiteServerStore {
 
     // MARK: - Live Activity Registrations
 
+    /// Writes nothing when the device is unknown or revoked, so no orphan registration
+    /// can appear after revocation.
     public func upsertLiveActivity(_ reg: LiveActivityRegistration) throws {
         // Replace any stale token for the same (device, vin) since BetterBlue runs at most
         // one Live Activity per vehicle on a device at a time.
@@ -577,7 +625,9 @@ public actor SQLiteServerStore {
                 push_token, device_id, vin, account_id, activity_type,
                 vehicle_name, charging_color_name, climate_preset_name, climate_preset_icon,
                 started_at, last_pushed_at, last_polled_at, wakeup_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL)
             ON CONFLICT(push_token) DO UPDATE SET
                 device_id = excluded.device_id,
                 vin = excluded.vin,
@@ -602,6 +652,7 @@ public actor SQLiteServerStore {
         bindOptionalDouble(stmt, 11, reg.lastPushedAt?.timeIntervalSince1970)
         bindOptionalDouble(stmt, 12, reg.lastPolledAt?.timeIntervalSince1970)
         sqlite3_bind_int64(stmt, 13, Int64(reg.wakeupCount))
+        bindText(stmt, 14, reg.deviceId.uuidString)
         try stepDone(stmt)
     }
 
@@ -609,17 +660,21 @@ public actor SQLiteServerStore {
         let sql: String
         if vin != nil {
             sql = """
-                SELECT push_token, device_id, vin, account_id, activity_type,
-                       vehicle_name, charging_color_name, climate_preset_name, climate_preset_icon,
-                       started_at, last_pushed_at, last_polled_at, wakeup_count
-                FROM live_activity_registrations WHERE vin = ?;
+                SELECT r.push_token, r.device_id, r.vin, r.account_id, r.activity_type,
+                       r.vehicle_name, r.charging_color_name, r.climate_preset_name, r.climate_preset_icon,
+                       r.started_at, r.last_pushed_at, r.last_polled_at, r.wakeup_count
+                FROM live_activity_registrations r
+                INNER JOIN devices d ON d.id = r.device_id
+                WHERE d.revoked_at IS NULL AND r.vin = ?;
                 """
         } else {
             sql = """
-                SELECT push_token, device_id, vin, account_id, activity_type,
-                       vehicle_name, charging_color_name, climate_preset_name, climate_preset_icon,
-                       started_at, last_pushed_at, last_polled_at, wakeup_count
-                FROM live_activity_registrations;
+                SELECT r.push_token, r.device_id, r.vin, r.account_id, r.activity_type,
+                       r.vehicle_name, r.charging_color_name, r.climate_preset_name, r.climate_preset_icon,
+                       r.started_at, r.last_pushed_at, r.last_polled_at, r.wakeup_count
+                FROM live_activity_registrations r
+                INNER JOIN devices d ON d.id = r.device_id
+                WHERE d.revoked_at IS NULL;
                 """
         }
         let stmt = try prepare(sql)
