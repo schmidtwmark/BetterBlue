@@ -625,11 +625,16 @@ private func performPresetCommandWithLiveActivity(
         matchedPreset = nil
     }
 
+    // Without a matched preset, `BBAccount.startClimate` falls back in this same order.
+    let startedPreset = matchedPreset
+        ?? vehicle.safeClimatePresets.first(where: { $0.isSelected })
+        ?? vehicle.safeClimatePresets.first
     let session = await LiveActivityManager.shared.beginCommandProgress(
         for: vehicle,
         kind: .startClimate,
         climatePresetName: presetName,
-        climatePresetIcon: presetIcon
+        climatePresetIcon: presetIcon,
+        climateDurationMinutes: startedPreset?.climateOptions.duration
     )
     do {
         try await action(vehicle, matchedPreset, account, context)
