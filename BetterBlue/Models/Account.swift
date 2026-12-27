@@ -544,7 +544,7 @@ extension BBAccount {
         guard bbVehicle.isLive else { throw CancellationError() }
 
         // For Kia vehicles, ensure vehicleKey is populated by refreshing once if needed
-        if allowVehicleKeyRefresh && brandEnum == .kia && regionEnum != .europe && bbVehicle.vehicleKey == nil {
+        if allowVehicleKeyRefresh && brandEnum == .kia && regionEnum == .usa && bbVehicle.vehicleKey == nil {
             BBLogger.debug(.api, "BBAccount: Kia vehicle missing vehicleKey, fetching fresh data...")
             try await loadVehicles(modelContext: modelContext)
             return try await fetchVehicleStatus(
@@ -773,7 +773,7 @@ extension BBAccount {
         }
 
         // For Kia vehicles, ensure vehicleKey is populated by refreshing if needed
-        if brandEnum == .kia && regionEnum != .europe && bbVehicle.vehicleKey == nil {
+        if brandEnum == .kia && regionEnum == .usa && bbVehicle.vehicleKey == nil {
             BBLogger.debug(.api, "BBAccount: Kia vehicle missing vehicleKey, fetching fresh data...")
             let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
 
