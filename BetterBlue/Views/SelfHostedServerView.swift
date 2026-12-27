@@ -60,6 +60,13 @@ struct SelfHostedServerView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var showingUnpairConfirmation = false
+    @State private var isReleaseNotesExpanded: Bool = {
+        #if DEBUG
+        return ProcessInfo.processInfo.environment["SIM_RELEASE_NOTES_EXPANDED"] == "1"
+        #else
+        return false
+        #endif
+    }()
     @State private var mfaState = MFAFlowState()
 
     /// Server URL that came from a `betterblue://pair` link (opened or pasted). Nothing is
@@ -379,17 +386,156 @@ struct SelfHostedServerView: View {
     // MARK: - Connected Self-Hosted Sections
 
     @ViewBuilder
+    private func serverReleaseNotesView(version: String, notes: [String]) -> some View {
+        if !notes.isEmpty {
+            let collapsedCount = 2
+            let visibleNotes = isReleaseNotesExpanded ? notes : Array(notes.prefix(collapsedCount))
+            let needsExpandToggle = notes.count > collapsedCount || notes.prefix(collapsedCount).contains { $0.count > 65 }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("What's New in v\(version)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ForEach(Array(visibleNotes.enumerated()), id: \.offset) { _, note in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text(note)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(isReleaseNotesExpanded ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: isReleaseNotesExpanded)
+                    }
+                }
+
+                if needsExpandToggle {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isReleaseNotesExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(isReleaseNotesExpanded ? "Show Less" : "Show More")
+                            Image(systemName: isReleaseNotesExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.blue)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func connectedSections(serverURL: String) -> some View {
+        let installedVersion = health?.version ?? SelfHostedConfig.serverVersion(for: serverURL)
+        let latestVersion = SelfHostedConfig.latestServerVersion
+        let releaseNotes = SelfHostedConfig.latestServerReleaseNotes
+        let hasServerUpdate = SelfHostedConfig.isUpdateAvailable(
+            installedVersion: installedVersion,
+            latestVersion: latestVersion
+        )
+
+        if hasServerUpdate, let installedVersion {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Server Update Available")
+                                .font(.headline)
+                            Text("v\(installedVersion) → v\(latestVersion)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                    }
+
+                    serverReleaseNotesView(version: latestVersion, notes: releaseNotes)
+
+                    HStack(spacing: 12) {
+                        Link(destination: SelfHostedConfig.serverUpdateGuideURL) {
+                            Label("How to Update", systemImage: "arrow.up.right.square")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+
+                        Button {
+                            Task {
+                                isBusy = true
+                                defer { isBusy = false }
+                                await SelfHostedClient.refreshRelayLatestVersion(force: true)
+                                await refreshConnectedState(serverURL: serverURL)
+                            }
+                        } label: {
+                            Text("Check Again")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.vertical, 4)
+            }
+        } else if let installedVersion {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.title3)
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Server Up to Date")
+                                .font(.headline)
+                            Text("Running v\(installedVersion)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            Task {
+                                isBusy = true
+                                defer { isBusy = false }
+                                await SelfHostedClient.refreshRelayLatestVersion(force: true)
+                                await refreshConnectedState(serverURL: serverURL)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isBusy)
+                        .accessibilityLabel("Check for Server Updates")
+                    }
+
+                    serverReleaseNotesView(version: installedVersion, notes: releaseNotes)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+
         Section {
             HStack {
                 Label("Connected", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .font(.headline)
                 Spacer()
-                if let version = health?.version ?? SelfHostedConfig.serverVersion(for: serverURL) {
+                if let version = installedVersion {
                     Text("v\(version)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(hasServerUpdate ? .orange : .secondary)
                 }
             }
 
@@ -705,12 +851,27 @@ struct SelfHostedServerView: View {
     }
 
     private func refreshConnectedState(serverURL: String) async {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["SIM_SERVER_UPDATE_SCREEN"] != nil {
+            health = SelfHostedHealthDTO(
+                status: "ok",
+                version: SelfHostedConfig.serverVersion(for: serverURL) ?? "1.0.0",
+                uptimeSeconds: 14285,
+                pairedDevices: 2,
+                accountsCount: 1
+            )
+            return
+        }
+        #endif
         do {
             async let healthTask = SelfHostedClient.checkHealth(serverURL: serverURL)
             async let devicesTask = SelfHostedClient.listDevices(serverURL: serverURL)
+            async let relayTask: Void = SelfHostedClient.refreshRelayLatestVersion(force: false)
             let (h, d) = try await (healthTask, devicesTask)
+            _ = await relayTask
             health = h
             devices = d
+            NotificationCenter.default.post(name: .selfHostedConfigChanged, object: nil)
         } catch {
             errorMessage = error.localizedDescription
         }

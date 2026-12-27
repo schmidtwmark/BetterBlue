@@ -30,9 +30,24 @@ struct PairedServerRecord: Codable, Sendable, Equatable, Identifiable {
 // MARK: - Persistent Configuration (App Group + Shared Keychain)
 
 enum SelfHostedConfig {
+    static let bundledLatestServerVersion = "2026.12.4"
+    static let bundledLatestServerReleaseNotes: [String] = [
+        "Added beta support for 12 new regions (India, Australia, New Zealand, Japan, China, Brazil, Kia Canada, and Genesis Europe).",
+        "Climate Live Activities now auto-dismiss when driving, moving away from the parked location, or after 15 minutes.",
+        "Fixed Europe CCI sign-in cookie handling and Kia Canada PIN verification edge cases.",
+        "Switched BetterBlueServer to calendar versioning (YYYY.M.PATCH) with prebuilt multi-arch Docker images on GHCR."
+    ]
+    static let serverUpdateGuideURL = URL(
+        string: "https://github.com/schmidtwmark/BetterBlue/blob/main/Server/README.md#updating-betterblueserver"
+    )!
+
     private enum Keys {
         static let pairedServers = "SelfHostedServer.pairedServers"
         static let dismissedPairPromptURLs = "SelfHostedServer.dismissedPairPromptURLs"
+        static let dismissedUpdateBanners = "SelfHostedServer.dismissedUpdateBanners"
+        static let relayLatestServerVersion = "SelfHostedServer.relayLatestServerVersion"
+        static let relayLatestServerReleaseNotes = "SelfHostedServer.relayLatestServerReleaseNotes"
+        static let lastRelayVersionCheckDate = "SelfHostedServer.lastRelayVersionCheckDate"
         static let widgetPushToken = "SelfHostedServer.widgetPushToken"
         // Legacy single-server keys (migrated automatically on first read)
         static let legacyEnabled = "SelfHostedServer.enabled"
@@ -126,6 +141,134 @@ enum SelfHostedConfig {
 
     nonisolated static func serverVersion(for serverURL: String) -> String? {
         record(for: serverURL)?.serverVersion
+    }
+
+    nonisolated static func updateServerVersion(_ version: String, for serverURL: String) {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = normalizeURL(serverURL)
+        var records = pairedServers
+        guard let index = records.firstIndex(where: { $0.serverURL == normalized }) else { return }
+        guard records[index].serverVersion != trimmed else { return }
+        records[index].serverVersion = trimmed
+        persistRecords(records)
+    }
+
+    // MARK: Server Version Checks & Update Notices
+
+    nonisolated static var relayLatestServerVersion: String? {
+        get { defaults.string(forKey: Keys.relayLatestServerVersion) }
+        set {
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: Keys.relayLatestServerVersion)
+            } else {
+                defaults.removeObject(forKey: Keys.relayLatestServerVersion)
+            }
+        }
+    }
+
+    nonisolated static var relayLatestServerReleaseNotes: [String]? {
+        get { defaults.stringArray(forKey: Keys.relayLatestServerReleaseNotes) }
+        set {
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: Keys.relayLatestServerReleaseNotes)
+            } else {
+                defaults.removeObject(forKey: Keys.relayLatestServerReleaseNotes)
+            }
+        }
+    }
+
+    nonisolated static var lastRelayVersionCheckDate: Date? {
+        get { defaults.object(forKey: Keys.lastRelayVersionCheckDate) as? Date }
+        set {
+            if let newValue {
+                defaults.set(newValue, forKey: Keys.lastRelayVersionCheckDate)
+            } else {
+                defaults.removeObject(forKey: Keys.lastRelayVersionCheckDate)
+            }
+        }
+    }
+
+    /// Highest known recommended `BetterBlueServer` version from either the app bundle
+    /// or the push relay's `/health` metadata.
+    nonisolated static var latestServerVersion: String {
+        guard let relay = relayLatestServerVersion, !relay.isEmpty else {
+            return bundledLatestServerVersion
+        }
+        return compareVersions(bundledLatestServerVersion, relay) == .orderedAscending
+            ? relay
+            : bundledLatestServerVersion
+    }
+
+    /// Release notes corresponding to `latestServerVersion`, preferring relay notes when
+    /// the relay advertises a version equal to or newer than the bundled release.
+    nonisolated static var latestServerReleaseNotes: [String] {
+        if let relayVersion = relayLatestServerVersion,
+           let relayNotes = relayLatestServerReleaseNotes,
+           !relayNotes.isEmpty,
+           compareVersions(bundledLatestServerVersion, relayVersion) != .orderedDescending {
+            return relayNotes
+        }
+        return bundledLatestServerReleaseNotes
+    }
+
+    /// Compares dot-separated version strings (e.g. `"1.0.0"` vs `"2026.12.4"`).
+    /// Strips any leading `"v"` prefix and compares integer components left-to-right.
+    nonisolated static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func components(of raw: String) -> [Int] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix("v") || trimmed.hasPrefix("V")
+                ? String(trimmed.dropFirst())
+                : trimmed
+            return stripped.split(separator: ".").map { part in
+                let digits = part.prefix { $0.isNumber }
+                return Int(digits) ?? 0
+            }
+        }
+        let a = components(of: lhs)
+        let b = components(of: rhs)
+        let count = max(a.count, b.count)
+        for index in 0..<count {
+            let av = index < a.count ? a[index] : 0
+            let bv = index < b.count ? b[index] : 0
+            if av < bv { return .orderedAscending }
+            if av > bv { return .orderedDescending }
+        }
+        return .orderedSame
+    }
+
+    nonisolated static func isUpdateAvailable(
+        installedVersion: String?,
+        latestVersion: String = latestServerVersion
+    ) -> Bool {
+        guard let installedVersion else { return false }
+        let trimmed = installedVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return compareVersions(trimmed, latestVersion) == .orderedAscending
+    }
+
+    nonisolated static func isUpdateAvailable(for serverURL: String) -> Bool {
+        isUpdateAvailable(installedVersion: serverVersion(for: serverURL))
+    }
+
+    nonisolated static func isUpdateBannerDismissed(
+        for serverURL: String,
+        latestVersion: String = latestServerVersion
+    ) -> Bool {
+        let normalized = normalizeURL(serverURL)
+        let dict = defaults.dictionary(forKey: Keys.dismissedUpdateBanners) as? [String: String] ?? [:]
+        return dict[normalized] == latestVersion
+    }
+
+    nonisolated static func markUpdateBannerDismissed(
+        for serverURL: String,
+        latestVersion: String = latestServerVersion
+    ) {
+        let normalized = normalizeURL(serverURL)
+        guard !normalized.isEmpty else { return }
+        var dict = defaults.dictionary(forKey: Keys.dismissedUpdateBanners) as? [String: String] ?? [:]
+        dict[normalized] = latestVersion
+        defaults.set(dict, forKey: Keys.dismissedUpdateBanners)
     }
 
     nonisolated static func pairedWatchDeviceId(for serverURL: String) -> UUID? {
@@ -596,7 +739,7 @@ enum SelfHostedClient {
 
     nonisolated static func checkHealth(serverURL: String) async throws -> SelfHostedHealthDTO {
         let normalized = SelfHostedConfig.normalizeURL(serverURL)
-        return try await request(
+        let health: SelfHostedHealthDTO = try await request(
             baseURL: normalized,
             path: "/v1/health",
             method: "GET",
@@ -604,6 +747,91 @@ enum SelfHostedClient {
             body: Optional<Int>.none,
             timeout: 25
         )
+        if SelfHostedConfig.isPaired(serverURL: normalized) {
+            SelfHostedConfig.updateServerVersion(health.version, for: normalized)
+        }
+        return health
+    }
+
+    private struct RelayHealthDTO: Decodable, Sendable {
+        let latestServerVersion: String?
+        let latestServerReleaseNotes: [String]?
+    }
+
+    private static let relayVersionCacheTTL: TimeInterval = 6 * 3600
+
+    /// Fetches `latestServerVersion` and `latestServerReleaseNotes` from BetterBluePushRelay `/health` (cached 6h unless forced).
+    nonisolated static func refreshRelayLatestVersion(force: Bool = false) async {
+        if !force,
+           let lastCheck = SelfHostedConfig.lastRelayVersionCheckDate,
+           Date().timeIntervalSince(lastCheck) < relayVersionCacheTTL {
+            return
+        }
+        #if DEBUG
+        let relayBase = "https://betterblue-push-relay-dev.up.railway.app"
+        #else
+        let relayBase = "https://betterblue-push-relay-production.up.railway.app"
+        #endif
+        guard let url = URL(string: "\(relayBase)/health") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return
+            }
+            SelfHostedConfig.lastRelayVersionCheckDate = Date()
+            if let dto = try? JSONDecoder().decode(RelayHealthDTO.self, from: data) {
+                if let latest = dto.latestServerVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !latest.isEmpty {
+                    SelfHostedConfig.relayLatestServerVersion = latest
+                }
+                if let notes = dto.latestServerReleaseNotes?.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).filter({ !$0.isEmpty }),
+                   !notes.isEmpty {
+                    SelfHostedConfig.relayLatestServerReleaseNotes = notes
+                }
+            }
+        } catch {
+            // Best-effort background check; bundled version still acts as baseline.
+        }
+    }
+
+    /// Background check for paired servers: refreshes the relay's latest version
+    /// and pings `/v1/health` on each unique paired server URL to keep its stored
+    /// version up to date, posting `.selfHostedConfigChanged` if anything changed.
+    nonisolated static func refreshServerUpdateStatus(
+        for serverURLs: [String],
+        forceRelayCheck: Bool = false
+    ) async {
+        let uniqueURLs = Array(Set(serverURLs.map(SelfHostedConfig.normalizeURL))).filter {
+            !$0.isEmpty && SelfHostedConfig.isPaired(serverURL: $0)
+        }
+        guard !uniqueURLs.isEmpty else { return }
+
+        let beforeLatest = SelfHostedConfig.latestServerVersion
+        let beforeVersions = Dictionary(uniqueKeysWithValues: uniqueURLs.map {
+            ($0, SelfHostedConfig.serverVersion(for: $0))
+        })
+
+        await refreshRelayLatestVersion(force: forceRelayCheck)
+
+        await withTaskGroup(of: Void.self) { group in
+            for url in uniqueURLs {
+                group.addTask {
+                    _ = try? await checkHealth(serverURL: url)
+                }
+            }
+        }
+
+        let afterLatest = SelfHostedConfig.latestServerVersion
+        let changed = (beforeLatest != afterLatest) || uniqueURLs.contains {
+            beforeVersions[$0] != SelfHostedConfig.serverVersion(for: $0)
+        }
+        if changed {
+            await MainActor.run {
+                NotificationCenter.default.post(name: Notification.Name("SelfHostedConfigChanged"), object: nil)
+            }
+        }
     }
 
     nonisolated static func pair(

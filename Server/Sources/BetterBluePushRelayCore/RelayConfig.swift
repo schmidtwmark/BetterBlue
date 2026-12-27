@@ -1,6 +1,14 @@
 import Foundation
 
 public struct RelayConfig: Sendable {
+    public static let defaultLatestServerVersion = "2026.12.4"
+    public static let defaultLatestServerReleaseNotes: [String] = [
+        "Added beta support for 12 new regions (India, Australia, New Zealand, Japan, China, Brazil, Kia Canada, and Genesis Europe).",
+        "Climate Live Activities now auto-dismiss when driving, moving away from the parked location, or after 15 minutes.",
+        "Fixed Europe CCI sign-in cookie handling and Kia Canada PIN verification edge cases.",
+        "Switched BetterBlueServer to calendar versioning (YYYY.M.PATCH) with prebuilt multi-arch Docker images on GHCR."
+    ]
+
     public let host: String
     public let port: Int
     public let sqlitePath: String
@@ -17,6 +25,10 @@ public struct RelayConfig: Sendable {
     /// Optional single-IP header overwritten by a trusted edge proxy
     /// (`TRUSTED_CLIENT_IP_HEADER`, e.g. `X-Real-IP` on Railway). Ignored when nil.
     public let trustedClientIPHeader: String?
+    /// Latest recommended `BetterBlueServer` calendar version advertised on `/health`.
+    public let latestServerVersion: String
+    /// Concise bullet-point release notes for `latestServerVersion` advertised on `/health`.
+    public let latestServerReleaseNotes: [String]
 
     public init(
         host: String = "0.0.0.0",
@@ -30,7 +42,9 @@ public struct RelayConfig: Sendable {
         adminToken: String? = nil,
         tickIntervalSeconds: Int = 60,
         trustedProxyHops: Int = 0,
-        trustedClientIPHeader: String? = nil
+        trustedClientIPHeader: String? = nil,
+        latestServerVersion: String = RelayConfig.defaultLatestServerVersion,
+        latestServerReleaseNotes: [String] = RelayConfig.defaultLatestServerReleaseNotes
     ) {
         self.host = host
         self.port = port
@@ -44,6 +58,8 @@ public struct RelayConfig: Sendable {
         self.tickIntervalSeconds = tickIntervalSeconds
         self.trustedProxyHops = max(0, trustedProxyHops)
         self.trustedClientIPHeader = trustedClientIPHeader
+        self.latestServerVersion = latestServerVersion
+        self.latestServerReleaseNotes = latestServerReleaseNotes
     }
 
     public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> RelayConfig {
@@ -64,6 +80,17 @@ public struct RelayConfig: Sendable {
             let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+        let latestServerVersion = env["LATEST_SERVER_VERSION"].flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } ?? defaultLatestServerVersion
+        let latestServerReleaseNotes: [String] = env["LATEST_SERVER_RELEASE_NOTES"].flatMap { raw in
+            let parsed = raw
+                .split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return parsed.isEmpty ? nil : parsed
+        } ?? defaultLatestServerReleaseNotes
 
         return RelayConfig(
             host: host,
@@ -77,7 +104,9 @@ public struct RelayConfig: Sendable {
             adminToken: adminToken,
             tickIntervalSeconds: tickSeconds,
             trustedProxyHops: trustedProxyHops,
-            trustedClientIPHeader: trustedClientIPHeader
+            trustedClientIPHeader: trustedClientIPHeader,
+            latestServerVersion: latestServerVersion,
+            latestServerReleaseNotes: latestServerReleaseNotes
         )
     }
 

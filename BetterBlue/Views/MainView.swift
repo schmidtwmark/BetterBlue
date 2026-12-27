@@ -514,6 +514,11 @@ struct MainView: View {
             .onReceive(NotificationCenter.default.publisher(for: .selfHostedConfigChanged)) { _ in
                 selfHostedRefreshTick += 1
             }
+            .task(id: accounts.compactMap(\.activeSelfHostedServerURL).sorted().joined(separator: ",")) {
+                let serverURLs = accounts.compactMap(\.activeSelfHostedServerURL)
+                guard !serverURLs.isEmpty else { return }
+                await SelfHostedClient.refreshServerUpdateStatus(for: serverURLs)
+            }
             // MFA verify sheet attached at this layer (alongside the
             // other hoisted sheets) so it stays presented across the
             // scenePhase view-tree swap. Triggered from individual
@@ -647,7 +652,15 @@ struct MainView: View {
                             if let unpairedAccount = unpairedSelfHostedAccount {
                                 selfHostedPairingBanner(for: unpairedAccount)
                                     .padding(.horizontal, 16)
-                                    .padding(.top, 8)
+                                    .padding(.top, settingsButtonFloats ? 56 : 8)
+                            } else if let outdated = outdatedSelfHostedAccount {
+                                selfHostedUpdateBanner(
+                                    for: outdated.account,
+                                    installedVersion: outdated.installedVersion,
+                                    latestVersion: outdated.latestVersion
+                                )
+                                .padding(.horizontal, 16)
+                                .padding(.top, settingsButtonFloats ? 56 : 8)
                             }
                         }
                 }
@@ -659,6 +672,62 @@ struct MainView: View {
             guard let url = account.normalizedSelfHostedServerURL else { return false }
             return !SelfHostedConfig.isPaired(serverURL: url) && !SelfHostedConfig.isPromptDismissed(for: url)
         }
+    }
+
+    private var outdatedSelfHostedAccount: (account: BBAccount, installedVersion: String, latestVersion: String)? {
+        let latest = SelfHostedConfig.latestServerVersion
+        for account in accounts {
+            guard let url = account.activeSelfHostedServerURL,
+                  let installed = SelfHostedConfig.serverVersion(for: url),
+                  SelfHostedConfig.isUpdateAvailable(installedVersion: installed, latestVersion: latest),
+                  !SelfHostedConfig.isUpdateBannerDismissed(for: url, latestVersion: latest) else {
+                continue
+            }
+            return (account, installed, latest)
+        }
+        return nil
+    }
+
+    private func selfHostedUpdateBanner(
+        for account: BBAccount,
+        installedVersion: String,
+        latestVersion: String
+    ) -> some View {
+        let serverURL = account.activeSelfHostedServerURL ?? ""
+        return HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("BetterBlueServer Update")
+                    .font(.caption.weight(.semibold))
+                Text("v\(installedVersion) → v\(latestVersion) available")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button("Details") {
+                pairingAccountForSheet = account
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.mini)
+            Button {
+                SelfHostedConfig.markUpdateBannerDismissed(for: serverURL, latestVersion: latestVersion)
+                selfHostedRefreshTick += 1
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss server update notice")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(radius: 4, y: 2)
     }
 
     private func selfHostedPairingBanner(for account: BBAccount) -> some View {

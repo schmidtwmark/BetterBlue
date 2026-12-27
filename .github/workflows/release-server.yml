@@ -1,0 +1,81 @@
+name: Release BetterBlueServer (GHCR)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Calendar version tag (e.g. 2026.12.4); defaults to git tag or latest"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker-ghcr:
+    name: Build & Push ghcr.io/schmidtwmark/betterblue-server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (with BetterBlueKit submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Resolve version & BetterBlueKit commit
+        id: meta
+        run: |
+          commit="$(git ls-tree HEAD BetterBlueKit | awk '{print $3}')"
+          if [ -z "$commit" ]; then
+            echo "::error::No BetterBlueKit submodule gitlink found"
+            exit 1
+          fi
+          echo "betterbluekit_commit=$commit" >> "$GITHUB_OUTPUT"
+
+          raw_ver="${{ inputs.version }}"
+          if [ -z "$raw_ver" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            raw_ver="${GITHUB_REF#refs/tags/v}"
+          fi
+          echo "version=$raw_ver" >> "$GITHUB_OUTPUT"
+
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          tags="ghcr.io/schmidtwmark/betterblue-server:latest"
+          tags="$tags,ghcr.io/schmidtwmark/betterblue-server:sha-$short_sha"
+          if [ -n "$raw_ver" ]; then
+            tags="$tags,ghcr.io/schmidtwmark/betterblue-server:$raw_ver"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (multi-arch arm64/amd64)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push BetterBlueServer image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Server/Dockerfile.server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            BETTERBLUEKIT_COMMIT=${{ steps.meta.outputs.betterbluekit_commit }}
+          labels: |
+            org.opencontainers.image.title=BetterBlueServer
+            org.opencontainers.image.description=Self-hosted companion proxy, E2EE Live Activity engine, and widget push server for BetterBlue
+            org.opencontainers.image.source=https://github.com/schmidtwmark/BetterBlue
+            org.opencontainers.image.version=${{ steps.meta.outputs.version || github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

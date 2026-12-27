@@ -41,6 +41,7 @@ struct SettingsView: View {
     @State private var showingLiveActivitiesInfo = false
     @State private var showingExportSheet = false
     @State private var showingDiagnosticsInfo = false
+    @State private var selfHostedRefreshTick = 0
 
     // MARK: - Nightly charge check
 
@@ -128,10 +129,25 @@ struct SettingsView: View {
 
                                 Spacer()
 
-                                if account.activeSelfHostedServerURL != nil {
-                                    Text("Self-Hosted")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
+                                let _ = selfHostedRefreshTick
+                                if let activeServerURL = account.activeSelfHostedServerURL {
+                                    if SelfHostedConfig.isUpdateAvailable(for: activeServerURL) {
+                                        VStack(alignment: .trailing, spacing: 2) {
+                                            Text("Self-Hosted")
+                                                .font(.caption)
+                                                .foregroundStyle(.green)
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "arrow.down.circle.fill")
+                                                Text("Server Update")
+                                            }
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.orange)
+                                        }
+                                    } else {
+                                        Text("Self-Hosted")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
                                 } else if account.needsSelfHostedPairingOnThisDevice {
                                     Text("Pair Needed")
                                         .font(.caption)
@@ -418,6 +434,14 @@ struct SettingsView: View {
                         dismiss()
                     }
                 }
+            }
+            .task {
+                let serverURLs = accounts.compactMap(\.activeSelfHostedServerURL)
+                await SelfHostedClient.refreshServerUpdateStatus(for: serverURLs)
+                selfHostedRefreshTick += 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .selfHostedConfigChanged)) { _ in
+                selfHostedRefreshTick += 1
             }
         }
         .alert("Clear All Data", isPresented: $showingClearDataAlert) {

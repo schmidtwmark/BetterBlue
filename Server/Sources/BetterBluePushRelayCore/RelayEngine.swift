@@ -95,7 +95,9 @@ public actor RelayEngine {
             status: "ok",
             environment: config.apnsEnvironment,
             apnsConfigured: apns.isConfigured,
-            uptimeSeconds: max(0, Int(now.timeIntervalSince(startedAt)))
+            uptimeSeconds: max(0, Int(now.timeIntervalSince(startedAt))),
+            latestServerVersion: config.latestServerVersion,
+            latestServerReleaseNotes: config.latestServerReleaseNotes
         )
     }
 

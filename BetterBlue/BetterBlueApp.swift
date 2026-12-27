@@ -81,6 +81,9 @@ struct BetterBlueApp: App {
                 if let telemetryView = ProcessInfo.processInfo.environment["SIM_TELEMETRY_VIEW"] {
                     TelemetryPreviewHostView(screen: telemetryView)
                         .modelContainer(container)
+                } else if let serverUpdateScreen = ProcessInfo.processInfo.environment["SIM_SERVER_UPDATE_SCREEN"] {
+                    ServerUpdatePreviewHostView(screen: serverUpdateScreen)
+                        .modelContainer(container)
                 } else if ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] == "gallery" {
                     NavigationStack {
                         LiveActivityGalleryPreviewView()
@@ -256,6 +259,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             || ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] != nil
             || ProcessInfo.processInfo.environment["SIM_REDACT_MAP"] != nil
             || ProcessInfo.processInfo.environment["SIM_TELEMETRY_VIEW"] != nil
+            || ProcessInfo.processInfo.environment["SIM_SERVER_UPDATE_SCREEN"] != nil
         #else
         let skipNotificationPrompt = false
         #endif
@@ -484,4 +488,122 @@ struct ContainerFailureView: View {
         .padding(24)
     }
 }
+
+#if DEBUG
+private struct ServerUpdatePreviewHostView: View {
+    let screen: String
+    @Environment(\.modelContext) private var modelContext
+    @State private var seededAccount: BBAccount?
+
+    private static let previewServerURL = "https://betterblue.tailnet.ts.net"
+
+    var body: some View {
+        Group {
+            if let account = seededAccount {
+                switch screen {
+                case "settings":
+                    SettingsView()
+                case "account":
+                    NavigationStack {
+                        AccountInfoView(account: account)
+                    }
+                case "server", "server-uptodate":
+                    NavigationStack {
+                        SelfHostedServerView(account: account)
+                    }
+                default:
+                    MainView()
+                }
+            } else {
+                Color.clear
+            }
+        }
+        .onAppear {
+            guard seededAccount == nil else { return }
+            seedPreviewState()
+        }
+    }
+
+    private func seedPreviewState() {
+        let previewURL = Self.previewServerURL
+        let key = Data(repeating: 0x42, count: 32).base64EncodedString()
+        let previewVersion = screen == "server-uptodate" ? SelfHostedConfig.bundledLatestServerVersion : "1.0.0"
+        try? SelfHostedConfig.savePairing(
+            serverURL: previewURL,
+            deviceId: UUID(),
+            deviceToken: "preview-token",
+            liveActivityEncryptionKey: key,
+            serverVersion: previewVersion
+        )
+        // Clear any dismissal for the preview server
+        UserDefaults(suiteName: AppIdentifiers.appGroup)?.removeObject(forKey: "SelfHostedServer.dismissedUpdateBanners")
+        AppSettings.shared.redactMapForScreenshots = true
+
+        let existingAccounts = (try? modelContext.fetch(FetchDescriptor<BBAccount>())) ?? []
+        let account: BBAccount
+        if let first = existingAccounts.first {
+            account = first
+            account.brand = Brand.hyundai.rawValue
+            account.selfHostedServerURL = previewURL
+        } else {
+            let created = BBAccount(
+                username: "mark@betterblue.app",
+                password: "demo",
+                refreshToken: "",
+                pin: "1234",
+                brand: .hyundai,
+                region: .usa
+            )
+            created.selfHostedServerURL = previewURL
+            modelContext.insert(created)
+            account = created
+        }
+
+        let existingVehicles = (try? modelContext.fetch(FetchDescriptor<BBVehicle>())) ?? []
+        if existingVehicles.isEmpty {
+            let sample = Vehicle(
+                vin: "KM8KR4AE8PU000001",
+                regId: "REG000001",
+                model: "2023 IONIQ 5",
+                accountId: account.id,
+                fuelType: .electric,
+                generation: 2,
+                odometer: Distance(length: 21605, units: .miles)
+            )
+            let bbVehicle = BBVehicle(from: sample)
+            bbVehicle.account = account
+            bbVehicle.customName = "IONIQ 5"
+            bbVehicle.updateStatus(with: VehicleStatus(
+                vin: sample.vin,
+                gasRange: nil,
+                evStatus: VehicleStatus.EVStatus(
+                    charging: false,
+                    chargeSpeed: 0,
+                    evRange: VehicleStatus.FuelRange(
+                        range: Distance(length: 238, units: .miles),
+                        percentage: 78
+                    ),
+                    plugType: .unplugged,
+                    chargeTime: .seconds(0),
+                    targetSocAC: 90,
+                    targetSocDC: 80
+                ),
+                location: VehicleStatus.Location(latitude: 37.7749, longitude: -122.4194),
+                lockStatus: .locked,
+                climateStatus: VehicleStatus.ClimateStatus(
+                    defrostOn: false,
+                    airControlOn: false,
+                    steeringWheelHeatingOn: false,
+                    temperature: Temperature(value: 72, units: .fahrenheit)
+                ),
+                odometer: Distance(length: 21605, units: .miles),
+                syncDate: Date()
+            ))
+            modelContext.insert(bbVehicle)
+        }
+        try? modelContext.save()
+        seededAccount = account
+    }
+}
+#endif
 

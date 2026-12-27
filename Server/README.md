@@ -28,12 +28,14 @@ Running `BetterBlueServer` at home behind [Tailscale](https://tailscale.com) mea
 ### A. Raspberry Pi / Linux (Docker Compose)
 
 1. Install Docker and [Tailscale](https://tailscale.com/download/linux) on your Raspberry Pi or Linux server.
-2. Clone the repository (including `BetterBlueKit`) and start the container:
+2. Clone the repository and start the container using the prebuilt multi-arch (`amd64` / `arm64`) image from GitHub Container Registry:
    ```bash
-   git clone --recursive https://github.com/schmidtwmark/BetterBlue.git
+   git clone https://github.com/schmidtwmark/BetterBlue.git
    cd BetterBlue
+   docker compose -f Server/docker-compose.yml pull
    docker compose -f Server/docker-compose.yml up -d
    ```
+   *(Prefer building from source? Clone with `--recursive` and run `docker compose -f Server/docker-compose.yml up -d --build`.)*
 3. Expose the server privately over HTTPS on your tailnet with Tailscale Serve:
    ```bash
    tailscale serve --bg http://127.0.0.1:8080
@@ -139,6 +141,58 @@ If you prefer not to enter automaker credentials in the iOS app at all, set `BET
 ```
 
 `BetterBlueServer` encrypts those credentials into SQLite on boot and sends the account metadata to your phone automatically when you pair.
+
+---
+
+## Updating BetterBlueServer
+
+`BetterBlueServer` uses **calendar versioning** (`YYYY.M.PATCH`, e.g. `2026.12.4`) matching the BetterBlue iOS app. When a newer version is released, BetterBlue displays an **Update Available** notice in the app and under **Server Settings**.
+
+Your encrypted SQLite database (`/data/server.sqlite`), paired devices, and Live Activity keys are preserved across updates — you do **not** need to re-pair your phone or Watch.
+
+### Docker Compose (Prebuilt GHCR Image — Recommended)
+
+```bash
+cd BetterBlue
+docker compose -f Server/docker-compose.yml pull
+docker compose -f Server/docker-compose.yml up -d
+```
+
+*(Pin a specific release with `BETTERBLUE_VERSION=2026.12.4 docker compose -f Server/docker-compose.yml up -d`.)*
+
+### Docker Compose (Building from Source)
+
+```bash
+cd BetterBlue
+git pull --recurse-submodules
+docker compose -f Server/docker-compose.yml up -d --build
+```
+
+### Mac (Native Swift Binary)
+
+```bash
+cd BetterBlue
+git pull --recurse-submodules
+cd Server
+swift build -c release --product BetterBlueServer
+cp .build/release/BetterBlueServer "$HOME/Library/Application Support/BetterBlueServer/BetterBlueServer"
+launchctl kickstart -k gui/$(id -u)/com.betterblue.server
+```
+
+### Railway
+
+- If your Railway service tracks `schmidtwmark/BetterBlue` (`main`), new commits auto-deploy automatically.
+- If you forked the repository, sync your fork on GitHub and trigger a **Redeploy** from the Railway dashboard.
+
+### Fly.io
+
+```bash
+cd BetterBlue
+git pull --recurse-submodules
+fly deploy --config Server/fly.server.toml
+```
+
+After restarting your server, tap **Check Again** in **Server Settings** (or wait for the next background check) to verify the updated version.
 
 ---
 

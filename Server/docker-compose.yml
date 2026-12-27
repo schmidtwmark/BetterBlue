@@ -19,6 +19,7 @@
 
 services:
   betterblue-server:
+    image: ghcr.io/schmidtwmark/betterblue-server:${BETTERBLUE_VERSION:-latest}
     build:
       context: ..
       dockerfile: Server/Dockerfile.server

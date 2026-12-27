@@ -2,7 +2,7 @@ import Foundation
 
 public struct ServerConfig: Sendable {
     public static let defaultPushRelayURL = "https://betterblue-push-relay-production.up.railway.app"
-    public static let serverVersion = "1.0.0"
+    public static let serverVersion = "2026.12.4"
 
     public let host: String
     public let port: Int

@@ -748,6 +748,13 @@ struct PushRelayTests {
                 #expect(decoded.environment == "production")
                 #expect(decoded.live.activeWakeups == 2)
             }
+            try await client.execute(uri: "/health", method: .get) { res in
+                #expect(res.status == .ok)
+                let decoded = try JSONDecoder().decode(HealthResponse.self, from: Data(res.body.readableBytesView))
+                #expect(decoded.status == "ok")
+                #expect(decoded.latestServerVersion == RelayConfig.defaultLatestServerVersion)
+                #expect(decoded.latestServerReleaseNotes == RelayConfig.defaultLatestServerReleaseNotes)
+            }
         }
     }
 }

@@ -173,12 +173,23 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     public let environment: String
     public let apnsConfigured: Bool
     public let uptimeSeconds: Int
+    public let latestServerVersion: String?
+    public let latestServerReleaseNotes: [String]?
 
-    public init(status: String, environment: String, apnsConfigured: Bool, uptimeSeconds: Int) {
+    public init(
+        status: String,
+        environment: String,
+        apnsConfigured: Bool,
+        uptimeSeconds: Int,
+        latestServerVersion: String? = nil,
+        latestServerReleaseNotes: [String]? = nil
+    ) {
         self.status = status
         self.environment = environment
         self.apnsConfigured = apnsConfigured
         self.uptimeSeconds = uptimeSeconds
+        self.latestServerVersion = latestServerVersion
+        self.latestServerReleaseNotes = latestServerReleaseNotes
     }
 }
 

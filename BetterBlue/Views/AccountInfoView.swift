@@ -169,10 +169,19 @@ struct AccountInfoView: View {
                                 }
                             }
                             Spacer()
-                            if account.activeSelfHostedServerURL != nil {
-                                Text("Self-Hosted")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
+                            if let activeServerURL = account.activeSelfHostedServerURL {
+                                if SelfHostedConfig.isUpdateAvailable(for: activeServerURL) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                        Text("Update Available")
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                } else {
+                                    Text("Self-Hosted")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                }
                             } else if account.needsSelfHostedPairingOnThisDevice {
                                 Text("Pair Needed")
                                     .font(.caption)
