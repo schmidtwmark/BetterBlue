@@ -10,10 +10,18 @@ WORKDIR /build
 
 # Copy manifest and local BetterBlueKit package first for better layer caching.
 # Railway/Fly GitHub builds don't populate git submodules, so fall back to cloning BetterBlueKit.
+# The fallback fetches exactly the commit the BetterBlueKit submodule is pinned to. CI fails if this
+# ARG differs from the gitlink (`git ls-tree HEAD BetterBlueKit`), so update both together.
+ARG BETTERBLUEKIT_COMMIT=636bc6bf691a78d1d484772ac376539f483563b2
 COPY BetterBlueKit ./BetterBlueKit
 RUN if [ ! -f /build/BetterBlueKit/Package.swift ]; then \
       rm -rf /build/BetterBlueKit && \
-      git clone --depth 1 https://github.com/schmidtwmark/BetterBlueKit.git /build/BetterBlueKit; \
+      git init -q /build/BetterBlueKit && \
+      cd /build/BetterBlueKit && \
+      git remote add origin https://github.com/schmidtwmark/BetterBlueKit.git && \
+      git fetch -q --depth 1 origin "$BETTERBLUEKIT_COMMIT" && \
+      git checkout -q --detach FETCH_HEAD && \
+      test "$(git rev-parse HEAD)" = "$BETTERBLUEKIT_COMMIT"; \
     fi
 COPY Server/Package.swift Server/Package.resolved* ./Server/
 COPY Server/Sources ./Server/Sources

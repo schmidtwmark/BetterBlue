@@ -46,3 +46,25 @@ jobs:
         run: |
           swift build --build-system native
           swift test --build-system native
+
+  dockerfile-betterbluekit-pin:
+    name: Dockerfile BetterBlueKit pin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check BETTERBLUEKIT_COMMIT matches the BetterBlueKit submodule gitlink
+        run: |
+          expected="$(git ls-tree HEAD BetterBlueKit | awk '{print $3}')"
+          if [ -z "$expected" ]; then
+            echo "::error::No BetterBlueKit gitlink found in HEAD"
+            exit 1
+          fi
+          status=0
+          for f in Server/Dockerfile.server Server/Dockerfile.relay; do
+            actual="$(sed -n 's/^ARG BETTERBLUEKIT_COMMIT=//p' "$f")"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error file=$f::ARG BETTERBLUEKIT_COMMIT is '$actual' but the BetterBlueKit submodule is pinned to $expected"
+              status=1
+            fi
+          done
+          exit $status
