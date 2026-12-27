@@ -215,3 +215,87 @@ public struct RelayStatsResponse: Codable, Sendable, Equatable {
         self.totalExpiredRemoved = totalExpiredRemoved
     }
 }
+
+// MARK: - Client API Health Telemetry (Privacy-Preserving Aggregate Counters)
+
+public struct ClientHealthBucketInput: Codable, Sendable, Equatable {
+    public let brand: String
+    public let region: String
+    public let protocolType: String?
+    public let mode: String
+    public let operation: String
+    public let outcome: String
+    public let errorType: String?
+    public let errorCode: Int?
+    public let latencyBucket: String?
+    public let count: Int
+
+    enum CodingKeys: String, CodingKey {
+        case brand
+        case region
+        case protocolType = "protocol"
+        case mode
+        case operation
+        case outcome
+        case errorType
+        case errorCode
+        case latencyBucket
+        case count
+    }
+
+    public init(
+        brand: String,
+        region: String,
+        protocolType: String? = nil,
+        mode: String,
+        operation: String,
+        outcome: String,
+        errorType: String? = nil,
+        errorCode: Int? = nil,
+        latencyBucket: String? = nil,
+        count: Int
+    ) {
+        self.brand = brand
+        self.region = region
+        self.protocolType = protocolType
+        self.mode = mode
+        self.operation = operation
+        self.outcome = outcome
+        self.errorType = errorType
+        self.errorCode = errorCode
+        self.latencyBucket = latencyBucket
+        self.count = count
+    }
+}
+
+public struct ClientHealthReportRequest: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let reporterDayToken: String
+    public let appVersion: String
+    public let buildNumber: String
+    public let buckets: [ClientHealthBucketInput]
+
+    public init(
+        schemaVersion: Int = 1,
+        reporterDayToken: String,
+        appVersion: String,
+        buildNumber: String,
+        buckets: [ClientHealthBucketInput]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.reporterDayToken = reporterDayToken
+        self.appVersion = appVersion
+        self.buildNumber = buildNumber
+        self.buckets = buckets
+    }
+}
+
+public struct ClientHealthReportResponse: Codable, Sendable, Equatable {
+    public let accepted: Bool
+    public let bucketsAccepted: Int
+
+    public init(accepted: Bool, bucketsAccepted: Int) {
+        self.accepted = accepted
+        self.bucketsAccepted = bucketsAccepted
+    }
+}

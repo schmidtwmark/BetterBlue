@@ -141,6 +141,10 @@ struct MainView: View {
                     // The nightly check's default time follows the first
                     // EV's schedule, which a refresh may have changed.
                     Task { await LiveActivityManager.shared.syncNightlyCheck() }
+                    Task(priority: .utility) {
+                        try? await Task.sleep(for: .seconds(5))
+                        await AppTelemetry.shared.flushIfDue()
+                    }
                 }
             }
             .onAppear {
@@ -249,6 +253,7 @@ struct MainView: View {
         let backgroundTask = BackgroundTask(name: "BetterBlue.enterBackground")
         try? modelContext.save()
         Task {
+            await AppTelemetry.shared.flushIfDue()
             await CloudKitSyncMonitor.shared.waitUntilIdle(deadline: .now + .seconds(20))
             backgroundTask.end()
         }

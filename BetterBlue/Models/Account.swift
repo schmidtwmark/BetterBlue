@@ -261,7 +261,9 @@ extension BBAccount {
                 try? modelContext.save()
             }
 
-            authToken = try await api.login()
+            authToken = try await recordTelemetryOperation(.login) {
+                try await api.login()
+            }
 
             // persist refresh token in Account (can be used for login when token expired)
             if let token = authToken, !token.refreshToken.isEmpty {
@@ -365,7 +367,9 @@ extension BBAccount {
             BBLogger.error(.api, "BBAccount: MFA not supported for this API")
             throw APIError(message: "MFA not supported for this brand", apiName: "BBAccount")
         }
-        try await actualApi.sendMFACode(xid: xid, otpKey: otpKey, method: method)
+        try await recordTelemetryOperation(.mfa) {
+            try await actualApi.sendMFACode(xid: xid, otpKey: otpKey, method: method)
+        }
     }
 
     @MainActor
@@ -384,15 +388,13 @@ extension BBAccount {
             throw APIError(message: "MFA not supported for this brand", apiName: "BBAccount")
         }
 
-        // Step 1: Verify OTP - returns rmToken and sid
-        let (newRememberMeToken, verifyOTPSid) = try await actualApi.verifyMFACode(xid: xid, otpKey: otpKey, code: otp)
-
-        // Store the remember me token for future logins
+        // Step 1 & 2: Verify OTP and complete MFA login
+        let (newRememberMeToken, finalAuthToken): (String, AuthToken) = try await recordTelemetryOperation(.mfa) {
+            let (rmToken, verifyOTPSid) = try await actualApi.verifyMFACode(xid: xid, otpKey: otpKey, code: otp)
+            let token = try await actualApi.completeMFALogin(sid: verifyOTPSid, rmToken: rmToken)
+            return (rmToken, token)
+        }
         self.rememberMeToken = newRememberMeToken
-
-        // Step 2: Complete login by calling authUser again with rmtoken and sid
-        // Use the same API client - don't re-initialize as that would trigger another login
-        let finalAuthToken = try await actualApi.completeMFALogin(sid: verifyOTPSid, rmToken: newRememberMeToken)
         self.authToken = finalAuthToken
         if !finalAuthToken.refreshToken.isEmpty {
             self.refreshToken = finalAuthToken.refreshToken
@@ -517,12 +519,14 @@ extension BBAccount {
     func loadVehicles(modelContext: ModelContext) async throws {
         let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
 
-        do {
-            let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
-            updateVehicles(vehicles: fetchedVehicles)
-        } catch let error as APIError where shouldReauthenticate(for: error) {
-            // `handleAPIError` already re-authenticates, fetches vehicles, and calls `updateVehicles`.
-            try await handleAPIError(error, modelContext: modelContext)
+        try await recordTelemetryOperation(.fetchVehicles) {
+            do {
+                let fetchedVehicles = try await api.fetchVehicles(authToken: authToken)
+                updateVehicles(vehicles: fetchedVehicles)
+            } catch let error as APIError where shouldReauthenticate(for: error) {
+                // `handleAPIError` already re-authenticates, fetches vehicles, and calls `updateVehicles`.
+                try await handleAPIError(error, modelContext: modelContext)
+            }
         }
     }
 
@@ -557,17 +561,18 @@ extension BBAccount {
         }
 
         let vehicle = try bbVehicle.liveVehicle()
-        let status: VehicleStatus
-        do {
-            status = try await api.fetchVehicleStatus(for: vehicle, authToken: authToken, cached: cached)
-        } catch let error as APIError where shouldReauthenticate(for: error) {
-            try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
+        let status: VehicleStatus = try await recordTelemetryOperation(.fetchStatus, vehicle: bbVehicle) {
+            do {
+                return try await api.fetchVehicleStatus(for: vehicle, authToken: authToken, cached: cached)
+            } catch let error as APIError where shouldReauthenticate(for: error) {
+                try await handleAPIError(error, modelContext: modelContext)
+                guard let api = self.api, let authToken = self.authToken else {
+                    throw APIError.failedRetryLogin()
+                }
+                // Re-snapshot vehicle after handleAPIError refreshed vehicleKey/metadata.
+                let refreshedVehicle = try bbVehicle.liveVehicle()
+                return try await api.fetchVehicleStatus(for: refreshedVehicle, authToken: authToken, cached: cached)
             }
-            // Re-snapshot vehicle after handleAPIError refreshed vehicleKey/metadata.
-            let refreshedVehicle = try bbVehicle.liveVehicle()
-            status = try await api.fetchVehicleStatus(for: refreshedVehicle, authToken: authToken, cached: cached)
         }
         guard bbVehicle.isLive else { throw CancellationError() }
         if updateLiveActivity {
@@ -787,16 +792,18 @@ extension BBAccount {
         }
 
         let vehicle = try bbVehicle.liveVehicle()
-        do {
-            try await api.sendCommand(for: vehicle, command: command, authToken: authToken)
-        } catch let error as APIError where allowAuthRetry && shouldRetryCommand(after: error) {
-            BBLogger.info(.api, "BBAccount: command rejected (\(error.errorType)), re-authenticating and retrying once")
-            try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
+        try await recordTelemetryOperation(AppTelemetryOperation.from(command: command), vehicle: bbVehicle) {
+            do {
+                try await api.sendCommand(for: vehicle, command: command, authToken: authToken)
+            } catch let error as APIError where allowAuthRetry && shouldRetryCommand(after: error) {
+                BBLogger.info(.api, "BBAccount: command rejected (\(error.errorType)), re-authenticating and retrying once")
+                try await handleAPIError(error, modelContext: modelContext)
+                guard let api = self.api, let authToken = self.authToken else {
+                    throw APIError.failedRetryLogin()
+                }
+                let refreshedVehicle = try bbVehicle.liveVehicle()
+                try await api.sendCommand(for: refreshedVehicle, command: command, authToken: authToken)
             }
-            let refreshedVehicle = try bbVehicle.liveVehicle()
-            try await api.sendCommand(for: refreshedVehicle, command: command, authToken: authToken)
         }
 
         // Command Live Activity lifecycles are managed by each command caller
@@ -903,15 +910,17 @@ extension BBAccount {
         let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
-        do {
-            return try await api.fetchEVTripSummary(for: vehicle, authToken: authToken)
-        } catch let error as APIError where shouldReauthenticate(for: error) {
-            try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
+        return try await recordTelemetryOperation(.trips, vehicle: bbVehicle) {
+            do {
+                return try await api.fetchEVTripSummary(for: vehicle, authToken: authToken)
+            } catch let error as APIError where shouldReauthenticate(for: error) {
+                try await handleAPIError(error, modelContext: modelContext)
+                guard let api = self.api, let authToken = self.authToken else {
+                    throw APIError.failedRetryLogin()
+                }
+                let refreshedVehicle = try bbVehicle.liveVehicle()
+                return try await api.fetchEVTripSummary(for: refreshedVehicle, authToken: authToken)
             }
-            let refreshedVehicle = try bbVehicle.liveVehicle()
-            return try await api.fetchEVTripSummary(for: refreshedVehicle, authToken: authToken)
         }
     }
 
@@ -922,15 +931,17 @@ extension BBAccount {
         let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
-        do {
-            return try await api.fetchEVTripInfo(for: vehicle, authToken: authToken, date: date)
-        } catch let error as APIError where shouldReauthenticate(for: error) {
-            try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
+        return try await recordTelemetryOperation(.trips, vehicle: bbVehicle) {
+            do {
+                return try await api.fetchEVTripInfo(for: vehicle, authToken: authToken, date: date)
+            } catch let error as APIError where shouldReauthenticate(for: error) {
+                try await handleAPIError(error, modelContext: modelContext)
+                guard let api = self.api, let authToken = self.authToken else {
+                    throw APIError.failedRetryLogin()
+                }
+                let refreshedVehicle = try bbVehicle.liveVehicle()
+                return try await api.fetchEVTripInfo(for: refreshedVehicle, authToken: authToken, date: date)
             }
-            let refreshedVehicle = try bbVehicle.liveVehicle()
-            return try await api.fetchEVTripInfo(for: refreshedVehicle, authToken: authToken, date: date)
         }
     }
 
@@ -955,15 +966,17 @@ extension BBAccount {
         let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
-        do {
-            try await api.requestSurroundViewCapture(for: vehicle, authToken: authToken)
-        } catch let error as APIError where shouldReauthenticate(for: error) {
-            try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
+        try await recordTelemetryOperation(.surroundView, vehicle: bbVehicle) {
+            do {
+                try await api.requestSurroundViewCapture(for: vehicle, authToken: authToken)
+            } catch let error as APIError where shouldReauthenticate(for: error) {
+                try await handleAPIError(error, modelContext: modelContext)
+                guard let api = self.api, let authToken = self.authToken else {
+                    throw APIError.failedRetryLogin()
+                }
+                let refreshedVehicle = try bbVehicle.liveVehicle()
+                try await api.requestSurroundViewCapture(for: refreshedVehicle, authToken: authToken)
             }
-            let refreshedVehicle = try bbVehicle.liveVehicle()
-            try await api.requestSurroundViewCapture(for: refreshedVehicle, authToken: authToken)
         }
     }
 
@@ -977,15 +990,76 @@ extension BBAccount {
         let (api, authToken) = try await ensureAuthenticated(modelContext: modelContext)
         let vehicle = try bbVehicle.liveVehicle()
 
-        do {
-            return try await api.fetchSurroundViewCaptures(for: vehicle, authToken: authToken)
-        } catch let error as APIError where shouldReauthenticate(for: error) {
-            try await handleAPIError(error, modelContext: modelContext)
-            guard let api = self.api, let authToken = self.authToken else {
-                throw APIError.failedRetryLogin()
+        return try await recordTelemetryOperation(.surroundView, vehicle: bbVehicle) {
+            do {
+                return try await api.fetchSurroundViewCaptures(for: vehicle, authToken: authToken)
+            } catch let error as APIError where shouldReauthenticate(for: error) {
+                try await handleAPIError(error, modelContext: modelContext)
+                guard let api = self.api, let authToken = self.authToken else {
+                    throw APIError.failedRetryLogin()
+                }
+                let refreshedVehicle = try bbVehicle.liveVehicle()
+                return try await api.fetchSurroundViewCaptures(for: refreshedVehicle, authToken: authToken)
             }
-            let refreshedVehicle = try bbVehicle.liveVehicle()
-            return try await api.fetchSurroundViewCaptures(for: refreshedVehicle, authToken: authToken)
+        }
+    }
+
+    // MARK: - Privacy-Preserving Telemetry Helpers
+
+    @MainActor
+    private var telemetryProtocolDefault: String {
+        for v in safeVehicles {
+            let p = telemetryProtocol(for: v)
+            if p != "unknown" { return p }
+        }
+        return "unknown"
+    }
+
+    @MainActor
+    private func telemetryProtocol(for vehicle: BBVehicle?) -> String {
+        guard let opts = vehicle?.maybeMarketOptions else { return "unknown" }
+        switch opts {
+        case .hyundaiEurope(let ccs2), .kiaEurope(let ccs2):
+            return ccs2 ? "ccs2" : "legacy"
+        case .generic:
+            return "legacy"
+        }
+    }
+
+    @MainActor
+    private func recordTelemetryOperation<T>(
+        _ operation: AppTelemetryOperation,
+        vehicle: BBVehicle? = nil,
+        body: () async throws -> T
+    ) async throws -> T {
+        let start = Date()
+        let proto = vehicle.map { telemetryProtocol(for: $0) } ?? telemetryProtocolDefault
+        let brand = brandEnum
+        let region = regionEnum
+        let selfHosted = activeSelfHostedServerURL != nil
+        do {
+            let result = try await body()
+            AppTelemetry.recordAsync(
+                brand: brand,
+                region: region,
+                protocolType: proto,
+                isSelfHosted: selfHosted,
+                operation: operation,
+                duration: Date().timeIntervalSince(start),
+                error: nil
+            )
+            return result
+        } catch {
+            AppTelemetry.recordAsync(
+                brand: brand,
+                region: region,
+                protocolType: proto,
+                isSelfHosted: selfHosted,
+                operation: operation,
+                duration: Date().timeIntervalSince(start),
+                error: error
+            )
+            throw error
         }
     }
 

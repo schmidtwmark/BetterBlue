@@ -31,9 +31,16 @@ struct HTTPLogView: View {
         allLogs.filter { bbLog in
             let requestTypeMatch = selectedRequestTypes.contains(bbLog.log.requestType)
             let deviceTypeMatch = selectedDeviceTypes.contains(bbLog.deviceType)
-            let accountMatch = !hasInitializedAccountFilter
-                ? (accountId == nil || bbLog.log.accountId == accountId)
-                : selectedAccountIds.contains(bbLog.log.accountId)
+            let isSystemTelemetry = bbLog.log.accountId == AppTelemetry.logAccountId
+            let accountMatch: Bool = if let accountId {
+                bbLog.log.accountId == accountId
+            } else if isSystemTelemetry {
+                true
+            } else if !hasInitializedAccountFilter {
+                true
+            } else {
+                selectedAccountIds.contains(bbLog.log.accountId)
+            }
 
             return requestTypeMatch && deviceTypeMatch && accountMatch
         }

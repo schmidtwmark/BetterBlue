@@ -35,7 +35,12 @@ struct HTTPLogDetailView: View {
     }
 
     var body: some View {
-        TabView {
+        VStack(spacing: 0) {
+            if log.requestType == .telemetry {
+                TelemetryHTTPLogBanner()
+            }
+
+            TabView {
             // Request Tab
             HTTPLogContentView(
                 title: "Request",
@@ -85,6 +90,7 @@ struct HTTPLogDetailView: View {
                     Image(systemName: "list.bullet.rectangle")
                     Text("Stack Trace")
                 }
+            }
             }
         }
         .navigationTitle("HTTP Log Details")

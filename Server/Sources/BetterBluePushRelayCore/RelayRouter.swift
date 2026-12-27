@@ -30,6 +30,26 @@ public enum RelayRouter {
             htmlResponse(status: .ok, body: AdminDashboardHTML.page)
         }
 
+        router.get("/status") { _, _ -> Response in
+            htmlResponse(status: .ok, body: PublicStatusHTML.page)
+        }
+
+        router.get("/v1/telemetry/status") { _, _ -> Response in
+            do {
+                let status = try await engine.publicRegionalStatus()
+                return jsonResponse(status: .ok, body: status, cacheControl: "public, max-age=300")
+            } catch {
+                return jsonResponse(status: .internalServerError, body: ErrorResponse(error: "Failed to load status"))
+            }
+        }
+
+        router.post("/v1/telemetry/client-health") { request, context -> Response in
+            guard let body: ClientHealthReportRequest = await decodeBody(request, maxBytes: 8 * 1024) else {
+                return jsonResponse(status: .badRequest, body: ErrorResponse(error: "Invalid JSON body"))
+            }
+            return outcomeResponse(await engine.ingestClientHealth(body, clientIP: context.clientAddress))
+        }
+
         router.get("/admin/stats") { request, _ -> Response in
             if let authFailure = verifyAdminAuth(request, config: config) {
                 return authFailure
@@ -52,6 +72,21 @@ public enum RelayRouter {
                 return jsonResponse(status: .ok, body: metrics)
             } catch {
                 return jsonResponse(status: .internalServerError, body: ErrorResponse(error: "Failed to load metrics"))
+            }
+        }
+
+        router.get("/admin/client-health") { request, _ -> Response in
+            if let authFailure = verifyAdminAuth(request, config: config) {
+                return authFailure
+            }
+            let range = TelemetryRange.parse(request.uri.queryParameters.get("range"))
+            let version = request.uri.queryParameters.get("version")
+            let mode = request.uri.queryParameters.get("mode")
+            do {
+                let health = try await engine.clientHealthAdmin(range: range, version: version, mode: mode)
+                return jsonResponse(status: .ok, body: health)
+            } catch {
+                return jsonResponse(status: .internalServerError, body: ErrorResponse(error: "Failed to load client health"))
             }
         }
 
@@ -114,8 +149,8 @@ public enum RelayRouter {
         return router
     }
 
-    private static func decodeBody<T: Decodable>(_ request: Request) async -> T? {
-        guard let buffer = try? await request.body.collect(upTo: maxRequestBodyBytes) else {
+    private static func decodeBody<T: Decodable>(_ request: Request, maxBytes: Int = maxRequestBodyBytes) async -> T? {
+        guard let buffer = try? await request.body.collect(upTo: maxBytes) else {
             return nil
         }
         let data = Data(buffer.readableBytesView)
@@ -167,10 +202,17 @@ public enum RelayRouter {
         )
     }
 
-    private static func jsonResponse<T: Encodable>(status: HTTPResponse.Status, body: T) -> Response {
+    private static func jsonResponse<T: Encodable>(
+        status: HTTPResponse.Status,
+        body: T,
+        cacheControl: String? = nil
+    ) -> Response {
         let data = (try? JSONEncoder().encode(body)) ?? Data("{\"error\":\"encoding\"}".utf8)
         var headers = HTTPFields()
         headers[.contentType] = "application/json"
+        if let cacheControl {
+            headers[.cacheControl] = cacheControl
+        }
         return Response(
             status: status,
             headers: headers,

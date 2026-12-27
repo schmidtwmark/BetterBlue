@@ -84,4 +84,12 @@ public protocol RelayStore: Sendable {
     func queryTelemetryBuckets(sinceSec: Int64) async throws -> [TelemetryBucketRow]
     func queryTelemetryClients(sinceSec: Int64) async throws -> [TelemetryClientRow]
     func pruneTelemetry(beforeSec: Int64) async throws
+
+    // Client API Health Telemetry (daily rollups + daily salted reporter hashes)
+    func recordClientHealth(
+        buckets: [ClientHealthBucketRow],
+        reporters: [ClientHealthReporterRow]
+    ) async throws
+    func queryClientHealthBuckets(sinceSec: Int64) async throws -> [ClientHealthBucketRow]
+    func queryClientHealthReporters(sinceSec: Int64) async throws -> [ClientHealthReporterRow]
 }

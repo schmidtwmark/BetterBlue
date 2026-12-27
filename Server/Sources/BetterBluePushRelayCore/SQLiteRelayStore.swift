@@ -102,7 +102,42 @@ public actor SQLiteRelayStore: RelayStore {
             );
             """,
             "CREATE INDEX IF NOT EXISTS idx_telemetry_buckets_ts ON telemetry_buckets(bucket_start_sec);",
-            "CREATE INDEX IF NOT EXISTS idx_telemetry_clients_ts ON telemetry_clients(bucket_start_sec);"
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_clients_ts ON telemetry_clients(bucket_start_sec);",
+            """
+            CREATE TABLE IF NOT EXISTS client_health_buckets (
+                bucket_day_sec INTEGER NOT NULL,
+                app_version TEXT NOT NULL,
+                build_number TEXT NOT NULL,
+                brand TEXT NOT NULL,
+                region TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                error_type TEXT NOT NULL,
+                error_code INTEGER NOT NULL,
+                latency_bucket TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (
+                    bucket_day_sec, app_version, build_number, brand, region,
+                    protocol, mode, operation, outcome, error_type, error_code, latency_bucket
+                )
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS client_health_reporters (
+                bucket_day_sec INTEGER NOT NULL,
+                app_version TEXT NOT NULL,
+                brand TEXT NOT NULL,
+                region TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                reporter_hash TEXT NOT NULL,
+                PRIMARY KEY (bucket_day_sec, app_version, brand, region, operation, outcome, reporter_hash)
+            ) WITHOUT ROWID;
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_client_health_buckets_day ON client_health_buckets(bucket_day_sec);",
+            "CREATE INDEX IF NOT EXISTS idx_client_health_reporters_day ON client_health_reporters(bucket_day_sec);"
         ]
         for sql in statements {
             var errMsg: UnsafeMutablePointer<CChar>?
@@ -449,5 +484,164 @@ public actor SQLiteRelayStore: RelayStore {
         defer { sqlite3_finalize(delClients) }
         sqlite3_bind_int64(delClients, 1, beforeSec)
         try stepDone(delClients)
+
+        let delHealthBuckets = try prepare("DELETE FROM client_health_buckets WHERE bucket_day_sec < ?;")
+        defer { sqlite3_finalize(delHealthBuckets) }
+        sqlite3_bind_int64(delHealthBuckets, 1, beforeSec)
+        try stepDone(delHealthBuckets)
+
+        let delHealthReporters = try prepare("DELETE FROM client_health_reporters WHERE bucket_day_sec < ?;")
+        defer { sqlite3_finalize(delHealthReporters) }
+        sqlite3_bind_int64(delHealthReporters, 1, beforeSec)
+        try stepDone(delHealthReporters)
+    }
+
+    // MARK: - Client API Health Telemetry operations
+
+    public func recordClientHealth(
+        buckets: [ClientHealthBucketRow],
+        reporters: [ClientHealthReporterRow]
+    ) throws {
+        guard !buckets.isEmpty || !reporters.isEmpty else { return }
+        let db = try requireDB()
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil)
+        do {
+            let bucketStmt = try prepare("""
+                INSERT INTO client_health_buckets (
+                    bucket_day_sec, app_version, build_number, brand, region,
+                    protocol, mode, operation, outcome, error_type, error_code, latency_bucket, count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(
+                    bucket_day_sec, app_version, build_number, brand, region,
+                    protocol, mode, operation, outcome, error_type, error_code, latency_bucket
+                ) DO UPDATE SET count = count + excluded.count;
+                """)
+            defer { sqlite3_finalize(bucketStmt) }
+
+            for row in buckets {
+                sqlite3_reset(bucketStmt)
+                sqlite3_clear_bindings(bucketStmt)
+                sqlite3_bind_int64(bucketStmt, 1, row.bucketDaySec)
+                bindText(bucketStmt, index: 2, value: row.appVersion)
+                bindText(bucketStmt, index: 3, value: row.buildNumber)
+                bindText(bucketStmt, index: 4, value: row.brand.rawValue)
+                bindText(bucketStmt, index: 5, value: row.region.rawValue)
+                bindText(bucketStmt, index: 6, value: row.protocolType.rawValue)
+                bindText(bucketStmt, index: 7, value: row.mode.rawValue)
+                bindText(bucketStmt, index: 8, value: row.operation.rawValue)
+                bindText(bucketStmt, index: 9, value: row.outcome.rawValue)
+                bindText(bucketStmt, index: 10, value: row.errorType)
+                sqlite3_bind_int64(bucketStmt, 11, Int64(row.errorCode))
+                bindText(bucketStmt, index: 12, value: row.latencyBucket.rawValue)
+                sqlite3_bind_int64(bucketStmt, 13, Int64(row.count))
+                try stepDone(bucketStmt)
+            }
+
+            let reporterStmt = try prepare("""
+                INSERT OR IGNORE INTO client_health_reporters (
+                    bucket_day_sec, app_version, brand, region, operation, outcome, reporter_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """)
+            defer { sqlite3_finalize(reporterStmt) }
+
+            for row in reporters {
+                sqlite3_reset(reporterStmt)
+                sqlite3_clear_bindings(reporterStmt)
+                sqlite3_bind_int64(reporterStmt, 1, row.bucketDaySec)
+                bindText(reporterStmt, index: 2, value: row.appVersion)
+                bindText(reporterStmt, index: 3, value: row.brand.rawValue)
+                bindText(reporterStmt, index: 4, value: row.region.rawValue)
+                bindText(reporterStmt, index: 5, value: row.operation.rawValue)
+                bindText(reporterStmt, index: 6, value: row.outcome.rawValue)
+                bindText(reporterStmt, index: 7, value: row.reporterHash)
+                try stepDone(reporterStmt)
+            }
+
+            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        } catch {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
+        }
+    }
+
+    public func queryClientHealthBuckets(sinceSec: Int64) throws -> [ClientHealthBucketRow] {
+        let stmt = try prepare("""
+            SELECT bucket_day_sec, app_version, build_number, brand, region,
+                   protocol, mode, operation, outcome, error_type, error_code, latency_bucket, count
+            FROM client_health_buckets
+            WHERE bucket_day_sec >= ?
+            ORDER BY bucket_day_sec ASC;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, sinceSec)
+        var rows: [ClientHealthBucketRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let day = sqlite3_column_int64(stmt, 0)
+            guard let appVersion = columnText(stmt, index: 1),
+                  let buildNumber = columnText(stmt, index: 2),
+                  let brandRaw = columnText(stmt, index: 3),
+                  let brand = ClientHealthBrand(rawValue: brandRaw),
+                  let regionRaw = columnText(stmt, index: 4),
+                  let region = ClientHealthRegion(rawValue: regionRaw),
+                  let protoRaw = columnText(stmt, index: 5),
+                  let modeRaw = columnText(stmt, index: 6),
+                  let mode = ClientHealthMode(rawValue: modeRaw),
+                  let opRaw = columnText(stmt, index: 7),
+                  let op = ClientHealthOperation(rawValue: opRaw),
+                  let outRaw = columnText(stmt, index: 8),
+                  let outcome = ClientHealthOutcome(rawValue: outRaw),
+                  let errType = columnText(stmt, index: 9),
+                  let latRaw = columnText(stmt, index: 11) else { continue }
+            rows.append(ClientHealthBucketRow(
+                bucketDaySec: day,
+                appVersion: appVersion,
+                buildNumber: buildNumber,
+                brand: brand,
+                region: region,
+                protocolType: ClientHealthProtocol(rawValue: protoRaw) ?? .unknown,
+                mode: mode,
+                operation: op,
+                outcome: outcome,
+                errorType: errType,
+                errorCode: Int(sqlite3_column_int64(stmt, 10)),
+                latencyBucket: ClientHealthLatencyBucket(rawValue: latRaw) ?? .unknown,
+                count: Int(sqlite3_column_int64(stmt, 12))
+            ))
+        }
+        return rows
+    }
+
+    public func queryClientHealthReporters(sinceSec: Int64) throws -> [ClientHealthReporterRow] {
+        let stmt = try prepare("""
+            SELECT bucket_day_sec, app_version, brand, region, operation, outcome, reporter_hash
+            FROM client_health_reporters
+            WHERE bucket_day_sec >= ?;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, sinceSec)
+        var rows: [ClientHealthReporterRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let day = sqlite3_column_int64(stmt, 0)
+            guard let appVersion = columnText(stmt, index: 1),
+                  let brandRaw = columnText(stmt, index: 2),
+                  let brand = ClientHealthBrand(rawValue: brandRaw),
+                  let regionRaw = columnText(stmt, index: 3),
+                  let region = ClientHealthRegion(rawValue: regionRaw),
+                  let opRaw = columnText(stmt, index: 4),
+                  let op = ClientHealthOperation(rawValue: opRaw),
+                  let outRaw = columnText(stmt, index: 5),
+                  let outcome = ClientHealthOutcome(rawValue: outRaw),
+                  let hash = columnText(stmt, index: 6) else { continue }
+            rows.append(ClientHealthReporterRow(
+                bucketDaySec: day,
+                appVersion: appVersion,
+                brand: brand,
+                region: region,
+                operation: op,
+                outcome: outcome,
+                reporterHash: hash
+            ))
+        }
+        return rows
     }
 }

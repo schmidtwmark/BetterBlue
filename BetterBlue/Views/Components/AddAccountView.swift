@@ -69,6 +69,13 @@ struct AddAccountView: View {
     /// instant (no sheet).
     @State private var showingRefreshTokenInfo: Bool = false
     @State private var selectedSelfHostedServerURL: String?
+    /// Defaults to ON for new accounts (onboarding); existing users who already
+    /// configured diagnostics keep their saved preference.
+    @State private var shareDiagnostics: Bool = true
+    @State private var hasInitializedDiagnosticsToggle = false
+    @State private var showingDiagnosticsInfo = false
+    @State private var showingRegionalStatus = false
+    @State private var statusService = RegionalStatusService.shared
     /// Populated when login or first vehicle-load fails so the form can
     /// render a full `ErrorDetailsView` (headline + summary + technical
     /// details collapsed by default).
@@ -123,6 +130,7 @@ struct AddAccountView: View {
         Form {
             serviceConfigurationSection
             accountInformationSection
+            diagnosticsSection
             fakeVehicleConfigurationSection
             debugFailureSection
 
@@ -167,8 +175,34 @@ struct AddAccountView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingDiagnosticsInfo) {
+            DiagnosticsInfoSheet()
+        }
+        .sheet(isPresented: $showingRegionalStatus) {
+            NavigationStack {
+                RegionalStatusView(showDoneButton: true)
+            }
+        }
+        .task {
+            await statusService.fetchIfNeeded()
+        }
         .onAppear {
+            if !hasInitializedDiagnosticsToggle {
+                let settings = AppSettings.shared
+                if existingAccounts.isEmpty || !settings.hasConfiguredDiagnostics {
+                    shareDiagnostics = true
+                } else {
+                    shareDiagnostics = settings.shareAnonymousDiagnostics
+                }
+                hasInitializedDiagnosticsToggle = true
+            }
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["SIM_TELEMETRY_VIEW"] == nil {
+                focusedField = .username
+            }
+            #else
             focusedField = .username
+            #endif
         }
     }
 
@@ -235,6 +269,17 @@ struct AddAccountView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                }
+
+                if isSupportedSelection {
+                    RegionalStatusBannerRow(
+                        brand: selectedBrand,
+                        region: selectedRegion,
+                        entry: statusService.entry(for: selectedBrand, region: selectedRegion),
+                        isLoading: statusService.isLoading
+                    ) {
+                        showingRegionalStatus = true
                     }
                 }
             }
@@ -389,6 +434,27 @@ struct AddAccountView: View {
     }
 
     @ViewBuilder
+    private var diagnosticsSection: some View {
+        if selectedBrand != .fake && !isTestAccount {
+            Section {
+                Toggle("Share Anonymous Diagnostics", isOn: $shareDiagnostics)
+            } header: {
+                Text("Diagnostics")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(
+                        "Shares anonymous success and error counts by brand, region, and app version to power the community status page and catch regional breakages—never your VIN, account, or location."
+                    )
+                    Button("Learn what is sent") {
+                        showingDiagnosticsInfo = true
+                    }
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var fakeVehicleConfigurationSection: some View {
         // Fake Vehicle Configuration Section
         if selectedBrand == .fake {
@@ -464,6 +530,10 @@ struct AddAccountView: View {
                 isLoading = false
             }
             return
+        }
+
+        if selectedBrand != .fake && !isTestAccount {
+            AppSettings.shared.applyDiagnosticsConsent(shareDiagnostics)
         }
 
         do {

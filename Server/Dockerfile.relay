@@ -12,7 +12,7 @@ WORKDIR /build
 # Railway/Fly GitHub builds don't populate git submodules, so fall back to cloning BetterBlueKit.
 # The fallback fetches exactly the commit the BetterBlueKit submodule is pinned to. CI fails if this
 # ARG differs from the gitlink (`git ls-tree HEAD BetterBlueKit`), so update both together.
-ARG BETTERBLUEKIT_COMMIT=aa85787692dc67bff0d9810f7801a2253c660d2e
+ARG BETTERBLUEKIT_COMMIT=a7d54f25f1ab9f0c02dd98e74346ee650af1fd78
 COPY BetterBlueKit ./BetterBlueKit
 RUN if [ ! -f /build/BetterBlueKit/Package.swift ]; then \
       rm -rf /build/BetterBlueKit && \

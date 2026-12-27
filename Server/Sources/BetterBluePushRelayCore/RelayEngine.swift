@@ -44,6 +44,7 @@ public actor RelayEngine {
     /// Separate from `relayIPRateLimiter` so registrations and pushes from one
     /// address do not consume each other's budget.
     private let registrationIPRateLimiter: SlidingWindowRateLimiter
+    private let clientHealthIPRateLimiter: SlidingWindowRateLimiter
 
     private var totalWakeupsSent = 0
     private var totalNightlySent = 0
@@ -53,7 +54,9 @@ public actor RelayEngine {
 
     private var cachedTelemetrySalt: String?
     private var lastTelemetryPruneSec: Int64 = 0
+    private var cachedPublicStatus: (expiresAt: Date, response: PublicRegionalStatusResponse)?
     private static let telemetryRetentionSeconds: Int64 = 95 * 24 * 3600
+    private static let publicStatusCacheSeconds: TimeInterval = 300
 
     public init(
         store: any RelayStore,
@@ -63,6 +66,7 @@ public actor RelayEngine {
         relayTokenRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 10, windowSeconds: 60),
         relayIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 60, windowSeconds: 60),
         registrationIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 60, windowSeconds: 60),
+        clientHealthIPRateLimiter: SlidingWindowRateLimiter = SlidingWindowRateLimiter(maxRequests: 6, windowSeconds: 3600),
         startedAt: Date = Date()
     ) {
         self.store = store
@@ -72,6 +76,7 @@ public actor RelayEngine {
         self.relayTokenRateLimiter = relayTokenRateLimiter
         self.relayIPRateLimiter = relayIPRateLimiter
         self.registrationIPRateLimiter = registrationIPRateLimiter
+        self.clientHealthIPRateLimiter = clientHealthIPRateLimiter
         self.startedAt = startedAt
     }
 
@@ -297,15 +302,7 @@ public actor RelayEngine {
         let bucketStartSec = (Int64(now.timeIntervalSince1970) / 3600) * 3600
         let hashedClient: String?
         if let clientIdentifier, !clientIdentifier.isEmpty {
-            let salt: String
-            if let existing = cachedTelemetrySalt {
-                salt = existing
-            } else if let loaded = try? await store.telemetrySalt() {
-                cachedTelemetrySalt = loaded
-                salt = loaded
-            } else {
-                salt = "fallback"
-            }
+            let salt = await loadTelemetrySalt()
             let digest = SHA256.hash(data: Data("\(salt):\(mode.rawValue):\(clientIdentifier)".utf8))
             hashedClient = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         } else {
@@ -319,6 +316,461 @@ public actor RelayEngine {
             outcome: outcome,
             clientHash: hashedClient
         )
+    }
+
+    private func loadTelemetrySalt() async -> String {
+        if let existing = cachedTelemetrySalt {
+            return existing
+        }
+        if let loaded = try? await store.telemetrySalt() {
+            cachedTelemetrySalt = loaded
+            return loaded
+        }
+        return "fallback"
+    }
+
+    // MARK: - Client API Health Telemetry
+
+    private static let baselinePublicRegions: [(brand: ClientHealthBrand, region: ClientHealthRegion, isBeta: Bool)] = [
+        (.hyundai, .usa, false),
+        (.hyundai, .canada, true),
+        (.hyundai, .europe, true),
+        (.kia, .usa, false),
+        (.kia, .europe, true),
+        (.genesis, .usa, true),
+        (.genesis, .canada, true)
+    ]
+
+    public func ingestClientHealth(
+        _ req: ClientHealthReportRequest,
+        clientIP: String = "unknown",
+        now: Date = Date()
+    ) async -> RelayOutcome<ClientHealthReportResponse> {
+        guard await clientHealthIPRateLimiter.allow(key: clientIP, now: now) else {
+            return .tooManyRequests(ErrorResponse(error: "Rate limit exceeded for diagnostics upload"))
+        }
+
+        guard req.schemaVersion == 1 else {
+            return .badRequest(ErrorResponse(error: "Unsupported schemaVersion"))
+        }
+        guard ClientHealthValidation.isValidReporterDayToken(req.reporterDayToken) else {
+            return .badRequest(ErrorResponse(error: "Invalid reporterDayToken"))
+        }
+        guard ClientHealthValidation.isValidAppVersion(req.appVersion),
+              ClientHealthValidation.isValidBuildNumber(req.buildNumber) else {
+            return .badRequest(ErrorResponse(error: "Invalid appVersion or buildNumber"))
+        }
+        guard !req.buckets.isEmpty, req.buckets.count <= ClientHealthValidation.maxBucketsPerReport else {
+            return .badRequest(ErrorResponse(error: "buckets must contain 1...\(ClientHealthValidation.maxBucketsPerReport) items"))
+        }
+
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let bucketDaySec = (nowSec / 86_400) * 86_400
+        let salt = await loadTelemetrySalt()
+        // Daily-rotating salted hash: mathematically unlinkable across UTC days.
+        let digest = SHA256.hash(data: Data("\(salt):client-health:\(bucketDaySec):\(req.reporterDayToken)".utf8))
+        let reporterHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+
+        var bucketRows: [ClientHealthBucketRow] = []
+        bucketRows.reserveCapacity(req.buckets.count)
+        var reporterRows: [ClientHealthReporterRow] = []
+        var seenReporterKeys: Set<String> = []
+
+        for item in req.buckets {
+            guard let brand = ClientHealthBrand.parse(item.brand),
+                  let region = ClientHealthRegion.parse(item.region),
+                  let mode = ClientHealthMode.parse(item.mode),
+                  let operation = ClientHealthOperation.parse(item.operation),
+                  let outcome = ClientHealthOutcome.parse(item.outcome),
+                  (1...ClientHealthValidation.maxCountPerBucket).contains(item.count) else {
+                return .badRequest(ErrorResponse(error: "Invalid bucket entry"))
+            }
+
+            let errorTypeStr: String
+            let errorCodeInt: Int
+            if outcome == .ok {
+                errorTypeStr = ""
+                errorCodeInt = -1
+            } else {
+                errorTypeStr = (ClientHealthErrorType.parse(item.errorType) ?? .unknown).rawValue
+                if let code = item.errorCode {
+                    guard (0...ClientHealthValidation.maxErrorCode).contains(code) else {
+                        return .badRequest(ErrorResponse(error: "Invalid errorCode"))
+                    }
+                    errorCodeInt = code
+                } else {
+                    errorCodeInt = -1
+                }
+            }
+
+            let proto = ClientHealthProtocol.parse(item.protocolType)
+            let latency = ClientHealthLatencyBucket.parse(item.latencyBucket)
+
+            bucketRows.append(ClientHealthBucketRow(
+                bucketDaySec: bucketDaySec,
+                appVersion: req.appVersion,
+                buildNumber: req.buildNumber,
+                brand: brand,
+                region: region,
+                protocolType: proto,
+                mode: mode,
+                operation: operation,
+                outcome: outcome,
+                errorType: errorTypeStr,
+                errorCode: errorCodeInt,
+                latencyBucket: latency,
+                count: item.count
+            ))
+
+            let rKey = "\(brand.rawValue)|\(region.rawValue)|\(operation.rawValue)|\(outcome.rawValue)"
+            if seenReporterKeys.insert(rKey).inserted {
+                reporterRows.append(ClientHealthReporterRow(
+                    bucketDaySec: bucketDaySec,
+                    appVersion: req.appVersion,
+                    brand: brand,
+                    region: region,
+                    operation: operation,
+                    outcome: outcome,
+                    reporterHash: reporterHash
+                ))
+            }
+        }
+
+        do {
+            try await store.recordClientHealth(buckets: bucketRows, reporters: reporterRows)
+            return .ok(ClientHealthReportResponse(accepted: true, bucketsAccepted: bucketRows.count))
+        } catch {
+            logger.error("Failed storing client health telemetry: \(error)")
+            return .internalError(ErrorResponse(error: "Failed to persist diagnostics"))
+        }
+    }
+
+    public func clientHealthAdmin(
+        range: TelemetryRange,
+        version: String? = nil,
+        mode: String? = nil,
+        now: Date = Date()
+    ) async throws -> ClientHealthAdminResponse {
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let sinceSec = ((nowSec - range.windowSeconds) / 86_400) * 86_400
+        let allBuckets = try await store.queryClientHealthBuckets(sinceSec: sinceSec)
+        let allReporters = try await store.queryClientHealthReporters(sinceSec: sinceSec)
+
+        let normalizedVersion = (version?.isEmpty == false && version != "all") ? version : nil
+        let parsedMode = mode.flatMap { ($0.isEmpty || $0 == "all") ? nil : ClientHealthMode.parse($0) }
+
+        var availableVersionsSet: Set<String> = []
+        for b in allBuckets {
+            availableVersionsSet.insert(b.appVersion)
+        }
+        let availableVersions = availableVersionsSet.sorted(by: >)
+
+        let filteredBuckets = allBuckets.filter { row in
+            if let normalizedVersion, row.appVersion != normalizedVersion { return false }
+            if let parsedMode, row.mode != parsedMode { return false }
+            return true
+        }
+        let filteredReporters = allReporters.filter { row in
+            if let normalizedVersion, row.appVersion != normalizedVersion { return false }
+            return true
+        }
+
+        struct ErrorKey: Hashable {
+            let errorType: String
+            let errorCode: Int
+        }
+        struct OpAcc {
+            var ok = 0
+            var error = 0
+            var affectedReporters: Set<String> = []
+            var errors: [ErrorKey: Int] = [:]
+        }
+        struct RegionKey: Hashable {
+            let brand: ClientHealthBrand
+            let region: ClientHealthRegion
+        }
+        struct RegionAcc {
+            var ok = 0
+            var error = 0
+            var allReporters: Set<String> = []
+            var affectedReporters: Set<String> = []
+            var protocols: [String: Int] = [:]
+            var ops: [ClientHealthOperation: OpAcc] = [:]
+            var errors: [ErrorKey: Int] = [:]
+        }
+        struct VersionKey: Hashable {
+            let appVersion: String
+            let buildNumber: String
+        }
+        struct VersionAcc {
+            var ok = 0
+            var error = 0
+        }
+
+        var regionMap: [RegionKey: RegionAcc] = [:]
+        var versionMap: [VersionKey: VersionAcc] = [:]
+        var versionReporters: [String: Set<String>] = [:]
+        var totalOk = 0
+        var totalError = 0
+        var globalReporters: Set<String> = []
+
+        for row in filteredBuckets {
+            let rKey = RegionKey(brand: row.brand, region: row.region)
+            var rAcc = regionMap[rKey] ?? RegionAcc()
+            var oAcc = rAcc.ops[row.operation] ?? OpAcc()
+            let vKey = VersionKey(appVersion: row.appVersion, buildNumber: row.buildNumber)
+            var vAcc = versionMap[vKey] ?? VersionAcc()
+
+            if row.outcome == .ok {
+                totalOk += row.count
+                rAcc.ok += row.count
+                oAcc.ok += row.count
+                vAcc.ok += row.count
+            } else {
+                totalError += row.count
+                rAcc.error += row.count
+                oAcc.error += row.count
+                vAcc.error += row.count
+                let eKey = ErrorKey(
+                    errorType: row.errorType.isEmpty ? "unknown" : row.errorType,
+                    errorCode: row.errorCode
+                )
+                rAcc.errors[eKey, default: 0] += row.count
+                oAcc.errors[eKey, default: 0] += row.count
+            }
+            rAcc.protocols[row.protocolType.rawValue, default: 0] += row.count
+            rAcc.ops[row.operation] = oAcc
+            regionMap[rKey] = rAcc
+            versionMap[vKey] = vAcc
+        }
+
+        for rep in filteredReporters {
+            let token = "\(rep.bucketDaySec):\(rep.reporterHash)"
+            globalReporters.insert(token)
+            versionReporters[rep.appVersion, default: []].insert(token)
+            let rKey = RegionKey(brand: rep.brand, region: rep.region)
+            if var rAcc = regionMap[rKey] {
+                rAcc.allReporters.insert(token)
+                if rep.outcome == .error {
+                    rAcc.affectedReporters.insert(token)
+                    var oAcc = rAcc.ops[rep.operation] ?? OpAcc()
+                    oAcc.affectedReporters.insert(token)
+                    rAcc.ops[rep.operation] = oAcc
+                }
+                regionMap[rKey] = rAcc
+            }
+        }
+
+        let topErrorsFn: ([ErrorKey: Int]) -> [ClientHealthErrorBreakdown] = { map in
+            map.map { key, count in
+                ClientHealthErrorBreakdown(
+                    errorType: key.errorType,
+                    errorCode: key.errorCode >= 0 ? key.errorCode : nil,
+                    count: count
+                )
+            }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.errorType < $1.errorType }
+            .prefix(5)
+            .map { $0 }
+        }
+
+        let regions: [ClientHealthRegionAdminSummary] = regionMap.map { key, acc in
+            let total = acc.ok + acc.error
+            let rate = total > 0 ? Double(acc.ok) / Double(total) : 0
+            let opList: [ClientHealthOperationStats] = acc.ops.map { op, oAcc in
+                let oTotal = oAcc.ok + oAcc.error
+                return ClientHealthOperationStats(
+                    operation: op.rawValue,
+                    label: op.displayLabel,
+                    total: oTotal,
+                    ok: oAcc.ok,
+                    error: oAcc.error,
+                    successRate: oTotal > 0 ? Double(oAcc.ok) / Double(oTotal) : 0,
+                    affectedReporters: oAcc.affectedReporters.count,
+                    topErrors: topErrorsFn(oAcc.errors)
+                )
+            }.sorted { lhs, rhs in
+                if lhs.error != rhs.error { return lhs.error > rhs.error }
+                return lhs.total > rhs.total
+            }
+
+            return ClientHealthRegionAdminSummary(
+                brand: key.brand.rawValue,
+                brandLabel: key.brand.displayName,
+                region: key.region.rawValue,
+                regionLabel: key.region.displayName,
+                total: total,
+                ok: acc.ok,
+                error: acc.error,
+                successRate: rate,
+                totalReporters: acc.allReporters.count,
+                affectedReporters: acc.affectedReporters.count,
+                protocols: acc.protocols,
+                operations: opList,
+                topErrors: topErrorsFn(acc.errors)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.total != rhs.total { return lhs.total > rhs.total }
+            if lhs.brand != rhs.brand { return lhs.brand < rhs.brand }
+            return lhs.region < rhs.region
+        }
+
+        let versions: [ClientHealthVersionSummary] = versionMap.map { key, acc in
+            let total = acc.ok + acc.error
+            return ClientHealthVersionSummary(
+                appVersion: key.appVersion,
+                buildNumber: key.buildNumber,
+                total: total,
+                ok: acc.ok,
+                error: acc.error,
+                successRate: total > 0 ? Double(acc.ok) / Double(total) : 0,
+                reporters: versionReporters[key.appVersion]?.count ?? 0
+            )
+        }.sorted { lhs, rhs in
+            if lhs.appVersion != rhs.appVersion { return lhs.appVersion > rhs.appVersion }
+            return (Int(lhs.buildNumber) ?? 0) > (Int(rhs.buildNumber) ?? 0)
+        }
+
+        let totalCalls = totalOk + totalError
+        return ClientHealthAdminResponse(
+            range: range.rawValue,
+            generatedAt: nowSec,
+            filterVersion: normalizedVersion,
+            filterMode: parsedMode?.rawValue,
+            totalCalls: totalCalls,
+            okCalls: totalOk,
+            errorCalls: totalError,
+            overallSuccessRate: totalCalls > 0 ? Double(totalOk) / Double(totalCalls) : 0,
+            totalReporters: globalReporters.count,
+            availableVersions: availableVersions,
+            regions: regions,
+            versions: versions
+        )
+    }
+
+    public func publicRegionalStatus(
+        windowDays: Int = 7,
+        minReporters: Int = 3,
+        minCalls: Int = 10,
+        bypassCache: Bool = false,
+        now: Date = Date()
+    ) async throws -> PublicRegionalStatusResponse {
+        let isDefaultQuery = windowDays == 7 && minReporters == 3 && minCalls == 10
+        if !bypassCache, isDefaultQuery, let cached = cachedPublicStatus, now < cached.expiresAt {
+            return cached.response
+        }
+
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let sinceSec = ((nowSec - Int64(windowDays) * 86_400) / 86_400) * 86_400
+        let buckets = try await store.queryClientHealthBuckets(sinceSec: sinceSec)
+        let reporters = try await store.queryClientHealthReporters(sinceSec: sinceSec)
+
+        struct RegionKey: Hashable {
+            let brand: ClientHealthBrand
+            let region: ClientHealthRegion
+        }
+        struct CatAcc {
+            var ok = 0
+            var error = 0
+            var reporters: Set<String> = []
+        }
+        struct RegionAcc {
+            var ok = 0
+            var error = 0
+            var reporters: Set<String> = []
+            var categories: [ClientHealthPublicCategory: CatAcc] = [:]
+        }
+
+        var map: [RegionKey: RegionAcc] = [:]
+        for row in buckets {
+            let key = RegionKey(brand: row.brand, region: row.region)
+            var acc = map[key] ?? RegionAcc()
+            let cat = row.operation.publicCategory
+            var catAcc = acc.categories[cat] ?? CatAcc()
+            if row.outcome == .ok {
+                acc.ok += row.count
+                catAcc.ok += row.count
+            } else {
+                acc.error += row.count
+                catAcc.error += row.count
+            }
+            acc.categories[cat] = catAcc
+            map[key] = acc
+        }
+        for rep in reporters {
+            let key = RegionKey(brand: rep.brand, region: rep.region)
+            let token = "\(rep.bucketDaySec):\(rep.reporterHash)"
+            var acc = map[key] ?? RegionAcc()
+            acc.reporters.insert(token)
+            let cat = rep.operation.publicCategory
+            var catAcc = acc.categories[cat] ?? CatAcc()
+            catAcc.reporters.insert(token)
+            acc.categories[cat] = catAcc
+            map[key] = acc
+        }
+
+        var orderedKeys: [(brand: ClientHealthBrand, region: ClientHealthRegion, isBeta: Bool)] = Self.baselinePublicRegions
+        var seen: Set<RegionKey> = Set(orderedKeys.map { RegionKey(brand: $0.brand, region: $0.region) })
+        for key in map.keys.sorted(by: { ($0.brand.rawValue, $0.region.rawValue) < ($1.brand.rawValue, $1.region.rawValue) }) {
+            if seen.insert(key).inserted {
+                orderedKeys.append((key.brand, key.region, true))
+            }
+        }
+
+        func evalCategory(_ catAcc: CatAcc?) -> PublicCategoryStatus {
+            guard let catAcc else { return PublicCategoryStatus(status: .noData, successRate: nil) }
+            let total = catAcc.ok + catAcc.error
+            guard catAcc.reporters.count >= minReporters, total >= minCalls else {
+                return PublicCategoryStatus(status: .noData, successRate: nil)
+            }
+            let rate = Double(catAcc.ok) / Double(total)
+            return PublicCategoryStatus(
+                status: PublicHealthState.from(successRate: rate),
+                successRate: Int((rate * 100).rounded())
+            )
+        }
+
+        let entries: [PublicRegionStatusEntry] = orderedKeys.map { spec in
+            let key = RegionKey(brand: spec.brand, region: spec.region)
+            let acc = map[key]
+            let total = (acc?.ok ?? 0) + (acc?.error ?? 0)
+            let reporterCount = acc?.reporters.count ?? 0
+            let meetsThreshold = reporterCount >= minReporters && total >= minCalls
+            let overallRate = meetsThreshold && total > 0 ? Double(acc?.ok ?? 0) / Double(total) : nil
+            let overallStatus: PublicHealthState = overallRate.map { PublicHealthState.from(successRate: $0) } ?? .noData
+            let activity = PublicActivityTier.from(
+                reporters: reporterCount,
+                calls: total,
+                minReporters: minReporters,
+                minCalls: minCalls
+            )
+            return PublicRegionStatusEntry(
+                brand: spec.brand.rawValue,
+                brandLabel: spec.brand.displayName,
+                region: spec.region.rawValue,
+                regionLabel: spec.region.displayName,
+                isBeta: spec.isBeta,
+                status: overallStatus,
+                successRate: overallRate.map { Int(($0 * 100).rounded()) },
+                activity: activity,
+                operations: PublicRegionOperations(
+                    login: evalCategory(acc?.categories[.login]),
+                    status: evalCategory(acc?.categories[.status]),
+                    commands: evalCategory(acc?.categories[.commands])
+                )
+            )
+        }
+
+        let response = PublicRegionalStatusResponse(
+            windowDays: windowDays,
+            updatedAt: nowSec,
+            minReporters: minReporters,
+            regions: entries
+        )
+        if isDefaultQuery {
+            cachedPublicStatus = (now.addingTimeInterval(Self.publicStatusCacheSeconds), response)
+        }
+        return response
     }
 
     // MARK: - Wakeup endpoints

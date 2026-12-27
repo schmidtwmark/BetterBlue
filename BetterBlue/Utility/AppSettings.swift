@@ -276,6 +276,8 @@ class AppSettings {
     private let nightlyChargeCheckEnabledKey = "NightlyChargeCheckEnabled"
     private let nightlyChargeCheckMinutesKey = "NightlyChargeCheckMinutes"
     private let intentAuthRequiredActionsKey = "IntentAuthRequiredActions"
+    private let shareAnonymousDiagnosticsKey = "ShareAnonymousDiagnostics"
+    private let hasConfiguredDiagnosticsKey = "HasConfiguredDiagnostics"
 
     var preferredDistanceUnit: Distance.Units {
         didSet {
@@ -338,6 +340,12 @@ class AppSettings {
     nonisolated private static let distanceUnitKey = "DistanceUnit"
     nonisolated private static let temperatureUnitKey = "TemperatureUnit"
     nonisolated private static let widgetRefreshIntervalKey = "WidgetRefreshInterval"
+    nonisolated private static let shareAnonymousDiagnosticsLiveKey = "ShareAnonymousDiagnostics"
+
+    nonisolated static func liveShareAnonymousDiagnostics() -> Bool {
+        let defaults = UserDefaults(suiteName: appGroupSuiteName) ?? .standard
+        return defaults.bool(forKey: shareAnonymousDiagnosticsLiveKey)
+    }
     nonisolated private static let notificationsEnabledKey = "NotificationsEnabled"
     nonisolated private static let debugModeEnabledKey = "DebugModeEnabled"
     nonisolated private static let liveActivitiesEnabledKey = "LiveActivitiesEnabled"
@@ -504,6 +512,36 @@ class AppSettings {
         }
     }
 
+    /// Opt-in anonymous API health diagnostics (brand, region, operation,
+    /// success/error counts). Defaults to `false` so existing installs never
+    /// opt in silently; new onboarding accounts present a toggle defaulted ON.
+    var shareAnonymousDiagnostics: Bool {
+        didSet {
+            userDefaults.set(shareAnonymousDiagnostics, forKey: shareAnonymousDiagnosticsKey)
+            if !hasConfiguredDiagnostics {
+                hasConfiguredDiagnostics = true
+            }
+            if !shareAnonymousDiagnostics {
+                Task(priority: .utility) {
+                    await AppTelemetry.shared.clearBuffer()
+                }
+            }
+        }
+    }
+
+    /// Whether the user has explicitly set their diagnostics preference
+    /// (via onboarding or Settings).
+    var hasConfiguredDiagnostics: Bool {
+        didSet {
+            userDefaults.set(hasConfiguredDiagnostics, forKey: hasConfiguredDiagnosticsKey)
+        }
+    }
+
+    func applyDiagnosticsConsent(_ enabled: Bool) {
+        hasConfiguredDiagnostics = true
+        shareAnonymousDiagnostics = enabled
+    }
+
     /// Actions that require device authentication (Face ID / Touch ID / Passcode)
     /// when invoked from Siri, Shortcuts, Widgets, or Control Center.
     /// Empty by default (always allow).
@@ -603,6 +641,8 @@ class AppSettings {
         liveActivitiesEnabled = userDefaults.bool(forKey: liveActivitiesEnabledKey)
         nightlyChargeCheckEnabled = userDefaults.bool(forKey: nightlyChargeCheckEnabledKey)
         nightlyChargeCheckMinutes = userDefaults.object(forKey: nightlyChargeCheckMinutesKey) as? Int
+        hasConfiguredDiagnostics = userDefaults.bool(forKey: hasConfiguredDiagnosticsKey)
+        shareAnonymousDiagnostics = userDefaults.bool(forKey: shareAnonymousDiagnosticsKey)
 
         if let storedActions = userDefaults.stringArray(forKey: intentAuthRequiredActionsKey) {
             intentAuthRequiredActions = Set(storedActions.compactMap(IntentAuthAction.init(rawValue:)))

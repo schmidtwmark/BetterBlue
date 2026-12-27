@@ -78,7 +78,10 @@ struct BetterBlueApp: App {
             switch containerResult {
             case .ready(let container):
                 #if DEBUG && canImport(ActivityKit)
-                if ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] == "gallery" {
+                if let telemetryView = ProcessInfo.processInfo.environment["SIM_TELEMETRY_VIEW"] {
+                    TelemetryPreviewHostView(screen: telemetryView)
+                        .modelContainer(container)
+                } else if ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] == "gallery" {
                     NavigationStack {
                         LiveActivityGalleryPreviewView()
                     }
@@ -239,6 +242,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let skipNotificationPrompt = ProcessInfo.processInfo.arguments.contains("--sim-live-activity")
             || ProcessInfo.processInfo.environment["SIM_LIVE_ACTIVITY"] != nil
             || ProcessInfo.processInfo.environment["SIM_REDACT_MAP"] != nil
+            || ProcessInfo.processInfo.environment["SIM_TELEMETRY_VIEW"] != nil
         #else
         let skipNotificationPrompt = false
         #endif

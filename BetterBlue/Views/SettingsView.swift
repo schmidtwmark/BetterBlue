@@ -40,6 +40,7 @@ struct SettingsView: View {
     #endif
     @State private var showingLiveActivitiesInfo = false
     @State private var showingExportSheet = false
+    @State private var showingDiagnosticsInfo = false
 
     // MARK: - Nightly charge check
 
@@ -245,6 +246,33 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        RegionalStatusView()
+                    } label: {
+                        Label("Regional Service Status", systemImage: "waveform.path.ecg")
+                    }
+
+                    Toggle("Share Anonymous Diagnostics", isOn: $appSettings.shareAnonymousDiagnostics)
+
+                    Button {
+                        showingDiagnosticsInfo = true
+                    } label: {
+                        HStack {
+                            Text("About Diagnostics & Pending Data")
+                            Spacer()
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Privacy & Community Status")
+                } footer: {
+                    Text(
+                        "Anonymous diagnostics send only brand, region, and operation success/error counts—never your VIN, account, or location. Every upload is visible in HTTP Logs."
+                    )
+                }
+
+                Section {
                     Toggle("Debug Mode", isOn: $appSettings.debugModeEnabled)
 
                     Toggle(isOn: $appSettings.redactMapForScreenshots) {
@@ -408,6 +436,9 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showingExportSheet) {
             DebugExportSheet(accounts: accounts, appSettings: appSettings, modelContext: modelContext)
+        }
+        .sheet(isPresented: $showingDiagnosticsInfo) {
+            DiagnosticsInfoSheet()
         }
     }
 

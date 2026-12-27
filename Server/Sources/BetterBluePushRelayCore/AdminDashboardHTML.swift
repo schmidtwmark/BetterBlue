@@ -494,6 +494,63 @@ public enum AdminDashboardHTML {
       flex-wrap: wrap;
       gap: 8px;
     }
+    .health-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .health-select {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 550;
+      outline: none;
+    }
+    .health-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 650;
+    }
+    .health-pill.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
+    .health-pill.warn { background: rgba(251, 191, 36, 0.14); color: var(--warn); }
+    .health-pill.bad { background: rgba(248, 113, 113, 0.14); color: var(--danger); }
+    .err-tag {
+      display: inline-block;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.25);
+      color: #fca5a5;
+      padding: 1px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin: 2px 4px 2px 0;
+    }
+    .proto-tag {
+      display: inline-block;
+      background: rgba(56, 189, 248, 0.10);
+      color: var(--direct);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 600;
+      margin-right: 4px;
+    }
+    tr.region-row { cursor: pointer; }
+    tr.region-row:hover { background: var(--bg-hover); }
+    tr.ops-detail-row td { background: var(--bg-elev); padding: 12px 18px; }
+    .ops-mini { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .ops-mini th, .ops-mini td { padding: 6px 10px; border-bottom: 1px solid var(--border); }
+    .ops-mini tr:last-child td { border-bottom: none; }
+    a.btn { text-decoration: none; }
   </style>
 </head>
 <body>
@@ -514,12 +571,17 @@ public enum AdminDashboardHTML {
         </div>
       </div>
       <div class="controls">
+        <div class="segmented" id="tabGroup">
+          <button data-tab="relay" class="active">Push Relay</button>
+          <button data-tab="health">API Health</button>
+        </div>
         <div class="segmented" id="rangeGroup">
           <button data-range="24h" class="active">24h</button>
           <button data-range="7d">7d</button>
           <button data-range="30d">30d</button>
           <button data-range="90d">90d</button>
         </div>
+        <a href="/status" target="_blank" rel="noopener" class="btn">Public Status ↗</a>
         <button id="autoBtn" class="btn active" title="Auto-refresh every 30 seconds">Auto 30s</button>
         <button id="refreshBtn" class="btn">Refresh</button>
         <button id="signOutBtn" class="btn ghost">Sign Out</button>
@@ -528,6 +590,7 @@ public enum AdminDashboardHTML {
 
     <div id="bannerError" class="banner-error"></div>
 
+    <div id="relayTab">
     <section class="kpi-grid">
       <div class="card">
         <div class="kpi-label"><span>Unique Clients</span><span id="kpiRange1">24h</span></div>
@@ -666,6 +729,101 @@ public enum AdminDashboardHTML {
         </table>
       </div>
     </section>
+    </div>
+
+    <div id="healthTab" style="display:none">
+      <div class="health-filters">
+        <label style="color:var(--muted);font-size:12px">App Version:</label>
+        <select id="healthVersionSelect" class="health-select">
+          <option value="all">All Versions</option>
+        </select>
+        <label style="color:var(--muted);font-size:12px;margin-left:6px">Mode:</label>
+        <select id="healthModeSelect" class="health-select">
+          <option value="all">All Modes</option>
+          <option value="direct">Direct</option>
+          <option value="self_hosted">Self-Hosted</option>
+        </select>
+      </div>
+
+      <section class="kpi-grid">
+        <div class="card">
+          <div class="kpi-label"><span>Overall Success Rate</span><span id="hkRange1">24h</span></div>
+          <div class="kpi-value" id="hkRate">—</div>
+          <div class="kpi-meta">
+            <span>OK: <strong id="hkOk">—</strong></span>
+            <span>Errors: <strong id="hkErr">—</strong></span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kpi-label"><span>Total API Calls</span><span id="hkRange2">24h</span></div>
+          <div class="kpi-value" id="hkTotal">—</div>
+          <div class="kpi-meta"><span>Aggregated across opt-in apps</span></div>
+        </div>
+        <div class="card">
+          <div class="kpi-label"><span>Daily Reporters</span><span id="hkRange3">24h</span></div>
+          <div class="kpi-value" id="hkReporters">—</div>
+          <div class="kpi-meta"><span>Unlinkable daily salted hashes</span></div>
+        </div>
+        <div class="card">
+          <div class="kpi-label"><span>Brand × Regions</span><span>Active</span></div>
+          <div class="kpi-value" id="hkRegions">—</div>
+          <div class="kpi-meta"><span>Click any row to inspect operations</span></div>
+        </div>
+      </section>
+
+      <section class="card" style="margin-bottom:16px">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Brand &amp; Region API Health</h2>
+            <div class="card-sub">Click a region row to expand per-operation success rates and top error codes</div>
+          </div>
+        </div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead>
+              <tr>
+                <th>Brand &amp; Region</th>
+                <th>Health</th>
+                <th class="num">Calls</th>
+                <th class="num">OK / Err</th>
+                <th class="num">Reporters (Affected)</th>
+                <th>Top Errors</th>
+              </tr>
+            </thead>
+            <tbody id="healthRegionBody">
+              <tr><td colspan="6" class="empty-state">Waiting for diagnostics data…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Version Comparison</h2>
+            <div class="card-sub">Compare success rate across app versions and builds to catch release regressions</div>
+          </div>
+        </div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead>
+              <tr>
+                <th>App Version</th>
+                <th>Build</th>
+                <th>Success Rate</th>
+                <th class="num">Calls</th>
+                <th class="num">OK</th>
+                <th class="num">Errors</th>
+                <th class="num">Reporters</th>
+              </tr>
+            </thead>
+            <tbody id="healthVersionBody">
+              <tr><td colspan="7" class="empty-state">Waiting for diagnostics data…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
 
     <div class="footer-note">
       <span>Privacy: Client counts use an installation-local salted SHA-256 hash. No tokens, VINs, or IPs are persisted in telemetry.</span>
@@ -706,10 +864,15 @@ public enum AdminDashboardHTML {
     };
 
     const state = {
+      tab: 'relay',
       range: '24h',
+      healthVersion: 'all',
+      healthMode: 'all',
+      expandedRegions: new Set(),
       autoRefresh: true,
       timer: null,
       data: null,
+      healthData: null,
       hiddenClientSeries: new Set(),
       hiddenTypes: new Set(),
       hover: { clients: -1, mode: -1, types: -1 }
@@ -845,10 +1008,12 @@ public enum AdminDashboardHTML {
 
       renderClientsLegend();
       renderTypesLegend();
-      drawClientsChart();
-      drawModeChart();
-      drawDonutChart();
-      drawTypesChart();
+      if (state.tab === 'relay') {
+        drawClientsChart();
+        drawModeChart();
+        drawDonutChart();
+        drawTypesChart();
+      }
       renderBreakdownTable();
     }
 
@@ -1268,7 +1433,181 @@ public enum AdminDashboardHTML {
       return rows;
     });
 
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function healthPillClass(rate) {
+      if (rate >= 0.85) return 'ok';
+      if (rate >= 0.50) return 'warn';
+      return 'bad';
+    }
+
+    async function fetchClientHealth() {
+      const token = localStorage.getItem(TOKEN_KEY);
+      if (!token) {
+        openAuth('');
+        return;
+      }
+      $('bannerError').style.display = 'none';
+      const qs = new URLSearchParams({
+        range: state.range,
+        version: state.healthVersion,
+        mode: state.healthMode
+      });
+      try {
+        const res = await fetch(`/admin/client-health?${qs.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (res.status === 401) {
+          openAuth('Invalid admin token. Please try again.');
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        closeAuth();
+        state.healthData = data;
+        renderClientHealth();
+      } catch (err) {
+        $('bannerError').textContent = `Failed to load API health: ${err.message}`;
+        $('bannerError').style.display = 'block';
+      }
+    }
+
+    function renderClientHealth() {
+      const h = state.healthData;
+      if (!h) return;
+
+      $('hkRange1').textContent = h.range;
+      $('hkRange2').textContent = h.range;
+      $('hkRange3').textContent = h.range;
+      $('hkRate').textContent = h.totalCalls > 0 ? (Math.round(h.overallSuccessRate * 1000) / 10) + '%' : '—';
+      $('hkOk').textContent = fmtNum(h.okCalls);
+      $('hkErr').textContent = fmtNum(h.errorCalls);
+      $('hkTotal').textContent = fmtNum(h.totalCalls);
+      $('hkReporters').textContent = fmtNum(h.totalReporters);
+      $('hkRegions').textContent = fmtNum(h.regions.length);
+
+      const sel = $('healthVersionSelect');
+      const currentVal = state.healthVersion;
+      const options = ['all', ...(h.availableVersions || [])];
+      sel.innerHTML = options.map(v =>
+        `<option value="${esc(v)}"${v === currentVal ? ' selected' : ''}>${v === 'all' ? 'All Versions' : esc(v)}</option>`
+      ).join('');
+
+      const rBody = $('healthRegionBody');
+      if (!h.regions || h.regions.length === 0) {
+        rBody.innerHTML = '<tr><td colspan="6" class="empty-state">No client diagnostics recorded in this range yet.</td></tr>';
+      } else {
+        rBody.innerHTML = h.regions.map(r => {
+          const key = `${r.brand}:${r.region}`;
+          const expanded = state.expandedRegions.has(key);
+          const pct = Math.round(r.successRate * 1000) / 10;
+          const cls = healthPillClass(r.successRate);
+          const protos = Object.entries(r.protocols || {})
+            .filter(([, c]) => c > 0)
+            .map(([k, c]) => `<span class="proto-tag">${esc(k)}: ${fmtNum(c)}</span>`)
+            .join('');
+          const errs = (r.topErrors || []).map(e =>
+            `<span class="err-tag">${esc(e.errorType)}${e.errorCode != null ? ' (' + e.errorCode + ')' : ''} ×${fmtNum(e.count)}</span>`
+          ).join('') || '<span style="color:var(--dim)">None</span>';
+
+          let detailRow = '';
+          if (expanded) {
+            const opRows = (r.operations || []).map(o => {
+              const oPct = Math.round(o.successRate * 1000) / 10;
+              const oCls = healthPillClass(o.successRate);
+              const oErrs = (o.topErrors || []).map(e =>
+                `<span class="err-tag">${esc(e.errorType)}${e.errorCode != null ? ' (' + e.errorCode + ')' : ''} ×${fmtNum(e.count)}</span>`
+              ).join('') || '<span style="color:var(--dim)">—</span>';
+              return `<tr>
+                <td><strong>${esc(o.label)}</strong> <span style="color:var(--dim)">(${esc(o.operation)})</span></td>
+                <td><span class="health-pill ${oCls}">${oPct}%</span></td>
+                <td class="num">${fmtNum(o.total)}</td>
+                <td class="num">${fmtNum(o.ok)} / ${fmtNum(o.error)}</td>
+                <td class="num">${fmtNum(o.affectedReporters)}</td>
+                <td>${oErrs}</td>
+              </tr>`;
+            }).join('');
+            detailRow = `<tr class="ops-detail-row"><td colspan="6">
+              <table class="ops-mini">
+                <thead><tr><th>Operation</th><th>Success</th><th class="num">Calls</th><th class="num">OK / Err</th><th class="num">Affected Reporters</th><th>Top Errors</th></tr></thead>
+                <tbody>${opRows}</tbody>
+              </table>
+            </td></tr>`;
+          }
+
+          return `<tr class="region-row" data-rkey="${esc(key)}">
+            <td><strong>${expanded ? '▾ ' : '▸ '}${esc(r.brandLabel)} ${esc(r.regionLabel)}</strong><div>${protos}</div></td>
+            <td><span class="health-pill ${cls}">${pct}%</span></td>
+            <td class="num">${fmtNum(r.total)}</td>
+            <td class="num">${fmtNum(r.ok)} / ${fmtNum(r.error)}</td>
+            <td class="num">${fmtNum(r.totalReporters)} (${fmtNum(r.affectedReporters)})</td>
+            <td>${errs}</td>
+          </tr>${detailRow}`;
+        }).join('');
+      }
+
+      const vBody = $('healthVersionBody');
+      if (!h.versions || h.versions.length === 0) {
+        vBody.innerHTML = '<tr><td colspan="7" class="empty-state">No version data in this range.</td></tr>';
+      } else {
+        vBody.innerHTML = h.versions.map(v => {
+          const pct = Math.round(v.successRate * 1000) / 10;
+          const cls = healthPillClass(v.successRate);
+          return `<tr>
+            <td><strong>${esc(v.appVersion)}</strong></td>
+            <td><code>${esc(v.buildNumber)}</code></td>
+            <td><span class="health-pill ${cls}">${pct}%</span></td>
+            <td class="num">${fmtNum(v.total)}</td>
+            <td class="num">${fmtNum(v.ok)}</td>
+            <td class="num">${fmtNum(v.error)}</td>
+            <td class="num">${fmtNum(v.reporters)}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    function fetchActiveTab() {
+      if (state.tab === 'health') {
+        fetchClientHealth();
+      } else {
+        fetchMetrics();
+      }
+    }
+
     // Event bindings
+    $('tabGroup').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tab]');
+      if (!btn) return;
+      state.tab = btn.dataset.tab;
+      for (const b of $('tabGroup').querySelectorAll('button')) {
+        b.classList.toggle('active', b === btn);
+      }
+      $('relayTab').style.display = state.tab === 'relay' ? '' : 'none';
+      $('healthTab').style.display = state.tab === 'health' ? '' : 'none';
+      fetchActiveTab();
+    });
+
+    $('healthVersionSelect').addEventListener('change', (e) => {
+      state.healthVersion = e.target.value;
+      fetchClientHealth();
+    });
+
+    $('healthModeSelect').addEventListener('change', (e) => {
+      state.healthMode = e.target.value;
+      fetchClientHealth();
+    });
+
+    $('healthRegionBody').addEventListener('click', (e) => {
+      const row = e.target.closest('tr.region-row');
+      if (!row) return;
+      const key = row.dataset.rkey;
+      if (state.expandedRegions.has(key)) state.expandedRegions.delete(key);
+      else state.expandedRegions.add(key);
+      renderClientHealth();
+    });
+
     $('rangeGroup').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-range]');
       if (!btn) return;
@@ -1276,14 +1615,14 @@ public enum AdminDashboardHTML {
       for (const b of $('rangeGroup').querySelectorAll('button')) {
         b.classList.toggle('active', b === btn);
       }
-      fetchMetrics();
+      fetchActiveTab();
     });
 
-    $('refreshBtn').addEventListener('click', fetchMetrics);
+    $('refreshBtn').addEventListener('click', fetchActiveTab);
 
     function resetTimer() {
       if (state.timer) clearInterval(state.timer);
-      if (state.autoRefresh) state.timer = setInterval(fetchMetrics, 30000);
+      if (state.autoRefresh) state.timer = setInterval(fetchActiveTab, 30000);
     }
     $('autoBtn').addEventListener('click', () => {
       state.autoRefresh = !state.autoRefresh;
@@ -1303,11 +1642,11 @@ public enum AdminDashboardHTML {
       if (!val) return;
       localStorage.setItem(TOKEN_KEY, val);
       $('tokenInput').value = '';
-      fetchMetrics();
+      fetchActiveTab();
     });
 
     window.addEventListener('resize', () => {
-      if (!state.data) return;
+      if (!state.data || state.tab !== 'relay') return;
       drawClientsChart();
       drawModeChart();
       drawDonutChart();
