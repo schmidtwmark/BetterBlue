@@ -158,10 +158,17 @@ struct BetterBlueApp: App {
                                     ctx.insert(bbVehicle)
                                 }
                                 if let driving = env["SIM_DRIVING"] {
-                                    let allVehicles = (try? ctx.fetch(FetchDescriptor<BBVehicle>())) ?? []
-                                    for v in allVehicles {
-                                        v.accessoryOn = (driving == "1" || driving == "true")
+                                    let isDriving = (driving == "1" || driving == "true")
+                                    let applyDriving = {
+                                        let allVehicles = (try? ctx.fetch(FetchDescriptor<BBVehicle>())) ?? []
+                                        for v in allVehicles {
+                                            v.accessoryOn = isDriving
+                                        }
+                                        try? ctx.save()
                                     }
+                                    applyDriving()
+                                    try? await Task.sleep(for: .seconds(2.5))
+                                    applyDriving()
                                 }
                                 try? ctx.save()
                             }
