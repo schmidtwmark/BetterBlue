@@ -157,6 +157,12 @@ struct BetterBlueApp: App {
                                     ))
                                     ctx.insert(bbVehicle)
                                 }
+                                if let driving = env["SIM_DRIVING"] {
+                                    let allVehicles = (try? ctx.fetch(FetchDescriptor<BBVehicle>())) ?? []
+                                    for v in allVehicles {
+                                        v.accessoryOn = (driving == "1" || driving == "true")
+                                    }
+                                }
                                 try? ctx.save()
                             }
                             let args = ProcessInfo.processInfo.arguments

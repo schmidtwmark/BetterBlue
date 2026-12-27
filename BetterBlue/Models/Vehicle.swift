@@ -75,6 +75,12 @@ class BBVehicle {
     /// which makes it the one on/off signal that covers both powertrains.
     var accessoryOn: Bool?
 
+    /// True when the latest status reports active driver ignition / driving
+    /// (distinct from parked remote climate preconditioning).
+    var isDriving: Bool {
+        accessoryOn == true
+    }
+
     // Custom name and visibility (kept separate for easier queries)
     var customName: String?
     var isHidden: Bool = false
@@ -392,7 +398,15 @@ extension BBVehicle {
         doorOpen = status.doorOpen
         trunkOpen = status.trunkOpen
         hoodOpen = status.hoodOpen
-        accessoryOn = status.accessoryOn
+        if status.isDriving {
+            accessoryOn = true
+        } else if let acc = status.accessoryOn {
+            accessoryOn = acc
+        } else if status.engineOn != nil {
+            accessoryOn = false
+        } else {
+            accessoryOn = nil
+        }
         tirePressureWarning = status.tirePressureWarning
     }
 

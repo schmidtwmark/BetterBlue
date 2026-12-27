@@ -997,7 +997,8 @@ struct PersistentVehicleSheet: View {
                 // not glanceable.
                 SheetTitle(
                     name: bbVehicle.displayName,
-                    updated: bbVehicle.lastUpdated.map { formatLastUpdated($0) }
+                    updated: bbVehicle.lastUpdated.map { formatLastUpdated($0) },
+                    isDriving: bbVehicle.isDriving
                 )
                 Spacer(minLength: 0)
                 CircularIconButton(
@@ -1298,6 +1299,14 @@ struct PersistentVehicleSheet: View {
                     icon: "car",
                     label: "Car Timestamp",
                     value: formatLastUpdated(syncDate)
+                )
+            }
+            if bbVehicle.accessoryOn != nil {
+                DetailRow(
+                    icon: "steeringwheel",
+                    label: "Vehicle State",
+                    value: bbVehicle.isDriving ? "Driving" : "Parked",
+                    valueColor: bbVehicle.isDriving ? .blue : .secondary
                 )
             }
             DetailRow(
@@ -2079,18 +2088,35 @@ private struct ControlsSizingTemplate: View {
 
 // MARK: - Header title
 
-/// Vehicle name over its "last updated" line.
+/// Vehicle name over its "last updated" line, with an optional live
+/// Driving badge beside the name when ignition/accessory power is active.
 private struct SheetTitle: View {
     let name: String
     let updated: String?
+    var isDriving: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(name)
-                .font(.title2)
-                .fontWeight(.bold)
-                .foregroundColor(.primary)
-                .lineLimit(1)
+            HStack(spacing: 8) {
+                Text(name)
+                    .font(.title2)
+                    .fontWeight(.bold)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                if isDriving {
+                    HStack(spacing: 4) {
+                        Image(systemName: "steeringwheel")
+                            .font(.caption2)
+                        Text("Driving")
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.blue.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.blue)
+                }
+            }
             if let updated {
                 Text(updated)
                     .font(.caption)
