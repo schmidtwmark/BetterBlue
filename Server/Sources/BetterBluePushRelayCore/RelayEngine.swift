@@ -335,10 +335,22 @@ public actor RelayEngine {
         (.hyundai, .usa, false),
         (.hyundai, .canada, true),
         (.hyundai, .europe, true),
+        (.hyundai, .india, true),
+        (.hyundai, .australia, true),
+        (.hyundai, .japan, true),
+        (.hyundai, .china, true),
+        (.hyundai, .brazil, true),
         (.kia, .usa, false),
+        (.kia, .canada, true),
         (.kia, .europe, true),
+        (.kia, .india, true),
+        (.kia, .australia, true),
+        (.kia, .newZealand, true),
+        (.kia, .china, true),
         (.genesis, .usa, true),
-        (.genesis, .canada, true)
+        (.genesis, .canada, true),
+        (.genesis, .europe, true),
+        (.genesis, .australia, true)
     ]
 
     public func ingestClientHealth(
