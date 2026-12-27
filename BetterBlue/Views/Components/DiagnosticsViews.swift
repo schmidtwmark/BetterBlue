@@ -251,59 +251,147 @@ struct RegionalStatusBannerRow: View {
 
 // MARK: - Full Regional Status View
 
+enum RegionalStatusGrouping: String, CaseIterable, Identifiable {
+    case region = "By Region"
+    case brand = "By Brand"
+
+    var id: String { rawValue }
+}
+
 struct RegionalStatusView: View {
     @State private var statusService = RegionalStatusService.shared
+    @State private var appSettings = AppSettings.shared
+    @State private var grouping: RegionalStatusGrouping
+    @State private var showingDiagnosticsInfo = false
     var showDoneButton: Bool = false
     @Environment(\.dismiss) private var dismiss
+
+    init(showDoneButton: Bool = false, initialGrouping: RegionalStatusGrouping = .region) {
+        self.showDoneButton = showDoneButton
+        _grouping = State(initialValue: initialGrouping)
+    }
+
+    private struct StatusGroup: Identifiable {
+        let id: String
+        let title: String
+        let entries: [RegionalStatusEntry]
+    }
+
+    private func groupedSections(from entries: [RegionalStatusEntry]) -> [StatusGroup] {
+        var order: [String] = []
+        var titles: [String: String] = [:]
+        var buckets: [String: [RegionalStatusEntry]] = [:]
+
+        for entry in entries {
+            let key = grouping == .region ? entry.region : entry.brand
+            let title = grouping == .region ? entry.regionLabel : entry.brandLabel
+            if buckets[key] == nil {
+                order.append(key)
+                titles[key] = title
+            }
+            buckets[key, default: []].append(entry)
+        }
+
+        return order.map { key in
+            StatusGroup(id: key, title: titles[key] ?? key, entries: buckets[key] ?? [])
+        }
+    }
+
+    private func hasAnyCategoryData(_ entry: RegionalStatusEntry) -> Bool {
+        entry.operations.login.status != .noData
+            || entry.operations.status.status != .noData
+            || entry.operations.commands.status != .noData
+    }
 
     var body: some View {
         List {
             if let snapshot = statusService.snapshot {
+                let allInsufficient = snapshot.regions.allSatisfy { $0.status == .noData && !hasAnyCategoryData($0) }
+
                 Section {
-                    ForEach(snapshot.regions) { entry in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                HStack(spacing: 6) {
-                                    Text("\(entry.brandLabel) \(entry.regionLabel)")
+                    Picker("Group By", selection: $grouping) {
+                        ForEach(RegionalStatusGrouping.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+
+                if allInsufficient {
+                    Section {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "chart.bar.xaxis.ascending")
+                                    .font(.title2)
+                                    .foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Gathering Community Reports")
                                         .font(.headline)
-                                    if entry.isBeta {
-                                        Text("BETA")
-                                            .font(.caption2)
-                                            .fontWeight(.bold)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.blue.opacity(0.15), in: Capsule())
-                                            .foregroundStyle(.blue)
-                                    }
-                                }
-                                Spacer()
-                                HStack(spacing: 4) {
-                                    Image(systemName: entry.status.iconName)
+                                    Text("Rolling \(snapshot.windowDays)-day window")
                                         .font(.caption)
-                                    Text(overallText(for: entry))
-                                        .font(.caption)
-                                        .fontWeight(.semibold)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(entry.status.color.opacity(0.14), in: Capsule())
-                                .foregroundStyle(entry.status.color)
                             }
 
-                            HStack(spacing: 8) {
-                                categoryBadge("Login", category: entry.operations.login)
-                                categoryBadge("Status", category: entry.operations.status)
-                                categoryBadge("Commands", category: entry.operations.commands)
+                            Text(
+                                "Not enough anonymous reports have arrived yet to publish regional scores. To protect privacy and avoid noisy alerts, each brand and region appears once at least \(snapshot.minReporters) distinct devices and 10 calls are recorded."
+                            )
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                            if appSettings.shareAnonymousDiagnostics {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                    Text("This device is contributing anonymous diagnostics.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.top, 2)
+                            } else {
+                                HStack(spacing: 10) {
+                                    Button {
+                                        appSettings.applyDiagnosticsConsent(true)
+                                    } label: {
+                                        Text("Enable Anonymous Diagnostics")
+                                            .font(.caption)
+                                            .fontWeight(.semibold)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(Color.accentColor, in: Capsule())
+                                            .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button("Learn More") {
+                                        showingDiagnosticsInfo = true
+                                    }
+                                    .font(.caption)
+                                }
+                                .padding(.top, 2)
                             }
                         }
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 6)
                     }
-                } header: {
-                    Text("Rolling \(snapshot.windowDays)-Day Community Health")
-                } footer: {
-                    Text(
-                        "Updated \(snapshot.updatedDate.formatted(date: .omitted, time: .shortened)). Regions require at least \(snapshot.minReporters) distinct daily reporters and 10 calls before a score is published."
-                    )
+                }
+
+                let groups = groupedSections(from: snapshot.regions)
+                ForEach(Array(groups.enumerated()), id: \.element.id) { idx, group in
+                    Section {
+                        ForEach(group.entries) { entry in
+                            statusRow(for: entry)
+                        }
+                    } header: {
+                        Text(group.title)
+                    } footer: {
+                        if idx == groups.count - 1 {
+                            Text(
+                                "Updated \(snapshot.updatedDate.formatted(date: .omitted, time: .shortened)). Regions require at least \(snapshot.minReporters) distinct daily reporters and 10 calls before a score is published."
+                            )
+                        }
+                    }
                 }
 
                 if let webURL = RegionalStatusService.publicWebStatusURL {
@@ -350,9 +438,61 @@ struct RegionalStatusView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingDiagnosticsInfo) {
+            DiagnosticsInfoSheet()
+        }
         .task {
             await statusService.fetchIfNeeded()
         }
+    }
+
+    @ViewBuilder
+    private func statusRow(for entry: RegionalStatusEntry) -> some View {
+        let primaryLabel = grouping == .region ? entry.brandLabel : entry.regionLabel
+        let showCategories = hasAnyCategoryData(entry)
+
+        VStack(alignment: .leading, spacing: showCategories ? 8 : 4) {
+            HStack {
+                HStack(spacing: 6) {
+                    Text(primaryLabel)
+                        .font(.headline)
+                    if entry.isBeta {
+                        Text("BETA")
+                            .font(.caption2)
+                            .fontWeight(.bold)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.blue)
+                    }
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    Image(systemName: entry.status.iconName)
+                        .font(.caption)
+                    Text(overallText(for: entry))
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(entry.status.color.opacity(0.14), in: Capsule())
+                .foregroundStyle(entry.status.color)
+            }
+
+            if showCategories {
+                HStack(spacing: 8) {
+                    categoryBadge("Login", category: entry.operations.login)
+                    categoryBadge("Status", category: entry.operations.status)
+                    categoryBadge("Commands", category: entry.operations.commands)
+                }
+            } else {
+                Text("Not enough reports in the last 7 days")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private func overallText(for entry: RegionalStatusEntry) -> String {
@@ -507,9 +647,17 @@ struct TelemetryPreviewHostView: View {
                 NavigationStack {
                     AddAccountView()
                 }
-            case "regional-status":
+            case "regional-status", "regional-status-region":
                 NavigationStack {
-                    RegionalStatusView()
+                    RegionalStatusView(initialGrouping: .region)
+                }
+            case "regional-status-brand":
+                NavigationStack {
+                    RegionalStatusView(initialGrouping: .brand)
+                }
+            case "regional-status-empty":
+                NavigationStack {
+                    RegionalStatusView(initialGrouping: .region)
                 }
             case "diagnostics-info":
                 DiagnosticsInfoSheet()
@@ -518,31 +666,7 @@ struct TelemetryPreviewHostView: View {
                     HTTPLogDetailView(log: sampleTelemetryLog)
                 }
             case "settings":
-                NavigationStack {
-                    Form {
-                        Section {
-                            NavigationLink {
-                                RegionalStatusView()
-                            } label: {
-                                Label("Regional Service Status", systemImage: "waveform.path.ecg")
-                            }
-                            Toggle("Share Anonymous Diagnostics", isOn: .constant(false))
-                            HStack {
-                                Text("About Diagnostics & Pending Data")
-                                Spacer()
-                                Image(systemName: "info.circle")
-                                    .foregroundStyle(.secondary)
-                            }
-                        } header: {
-                            Text("Privacy & Community Status")
-                        } footer: {
-                            Text(
-                                "Anonymous diagnostics send only brand, region, and operation success/error counts—never your VIN, account, or location. Every upload is visible in HTTP Logs."
-                            )
-                        }
-                    }
-                    .navigationTitle("Settings")
-                }
+                SettingsView()
             default:
                 NavigationStack {
                     RegionalStatusView()
@@ -550,7 +674,12 @@ struct TelemetryPreviewHostView: View {
             }
         }
         .onAppear {
-            RegionalStatusService.shared.seedPreviewSnapshot(RegionalStatusService.samplePreviewSnapshot)
+            if screen == "regional-status-empty" {
+                RegionalStatusService.shared.seedPreviewSnapshot(RegionalStatusService.sampleInsufficientDataSnapshot)
+                AppSettings.shared.applyDiagnosticsConsent(false)
+            } else {
+                RegionalStatusService.shared.seedPreviewSnapshot(RegionalStatusService.samplePreviewSnapshot)
+            }
             if screen == "telemetry-log" || screen == "diagnostics-info" {
                 AppSettings.shared.applyDiagnosticsConsent(true)
             }

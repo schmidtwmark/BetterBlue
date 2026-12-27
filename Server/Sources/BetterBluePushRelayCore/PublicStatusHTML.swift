@@ -106,12 +106,59 @@ public enum PublicStatusHTML {
       font-size: 12px;
       text-align: right;
     }
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
     .legend {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 18px;
+      gap: 8px;
     }
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 2px;
+    }
+    .segmented button {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .segmented button.active {
+      background: #2563eb;
+      color: #fff;
+    }
+    .group-row td {
+      background: var(--bg-elev);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      padding: 8px 16px;
+    }
+    .empty-callout {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      margin-bottom: 16px;
+      display: none;
+    }
+    .empty-callout h2 { margin: 0 0 4px; font-size: 15px; }
+    .empty-callout p { margin: 0; color: var(--muted); font-size: 13px; }
     .pill {
       display: inline-flex;
       align-items: center;
@@ -213,11 +260,22 @@ public enum PublicStatusHTML {
       </div>
     </header>
 
-    <div class="legend">
-      <span class="pill healthy"><span class="dot"></span>Working (≥ 85%)</span>
-      <span class="pill degraded"><span class="dot"></span>Partial Issues (50–84%)</span>
-      <span class="pill issues"><span class="dot"></span>Issues (&lt; 50%)</span>
-      <span class="pill no_data"><span class="dot"></span>Not Enough Data</span>
+    <div class="toolbar-row">
+      <div class="legend">
+        <span class="pill healthy"><span class="dot"></span>Working (≥ 85%)</span>
+        <span class="pill degraded"><span class="dot"></span>Partial (50–84%)</span>
+        <span class="pill issues"><span class="dot"></span>Issues (&lt; 50%)</span>
+        <span class="pill no_data"><span class="dot"></span>Not Enough Data</span>
+      </div>
+      <div class="segmented" id="groupToggle">
+        <button data-group="region" class="active">By Region</button>
+        <button data-group="brand">By Brand</button>
+      </div>
+    </div>
+
+    <div id="emptyCallout" class="empty-callout">
+      <h2>Gathering Community Reports</h2>
+      <p id="emptyCalloutText"></p>
     </div>
 
     <div class="card">
@@ -266,32 +324,77 @@ public enum PublicStatusHTML {
       return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
+    let cachedData = null;
+    let groupBy = 'region';
+
+    function renderTable() {
+      if (!cachedData) return;
+      const data = cachedData;
+      const allNoData = data.regions.every(r => r.status === 'no_data');
+      const callout = document.getElementById('emptyCallout');
+      if (allNoData) {
+        callout.style.display = 'block';
+        document.getElementById('emptyCalloutText').textContent =
+          `Not enough anonymous reports have arrived yet to publish regional scores. Each brand and region requires at least ${data.minReporters} distinct daily reporters and 10 calls over the rolling ${data.windowDays}-day window.`;
+      } else {
+        callout.style.display = 'none';
+      }
+
+      const groups = new Map();
+      for (const r of data.regions) {
+        const key = groupBy === 'region' ? r.region : r.brand;
+        const label = groupBy === 'region' ? r.regionLabel : r.brandLabel;
+        if (!groups.has(key)) groups.set(key, { label, items: [] });
+        groups.get(key).items.push(r);
+      }
+
+      const tbody = document.getElementById('rows');
+      let html = '';
+      for (const { label, items } of groups.values()) {
+        html += `<tr class="group-row"><td colspan="5">${escapeHTML(label)}</td></tr>`;
+        for (const r of items) {
+          const name = groupBy === 'region' ? r.brandLabel : r.regionLabel;
+          html += `
+            <tr>
+              <td>
+                <div class="region-name">
+                  ${escapeHTML(name)}
+                  ${r.isBeta ? '<span class="beta-tag">Beta</span>' : ''}
+                </div>
+                <div class="activity">${escapeHTML(ACTIVITY_LABEL[r.activity] || '')}</div>
+              </td>
+              <td>${pillHTML(r.status, r.successRate)}</td>
+              <td>${pillHTML(r.operations.login.status, r.operations.login.successRate)}</td>
+              <td>${pillHTML(r.operations.status.status, r.operations.status.successRate)}</td>
+              <td>${pillHTML(r.operations.commands.status, r.operations.commands.successRate)}</td>
+            </tr>
+          `;
+        }
+      }
+      tbody.innerHTML = html;
+    }
+
+    document.getElementById('groupToggle').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-group]');
+      if (!btn) return;
+      groupBy = btn.dataset.group;
+      for (const b of document.querySelectorAll('#groupToggle button')) {
+        b.classList.toggle('active', b === btn);
+      }
+      renderTable();
+    });
+
     async function load() {
       try {
         const res = await fetch('/v1/telemetry/status', { cache: 'no-store' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
+        cachedData = data;
         document.getElementById('windowLabel').textContent = `Rolling ${data.windowDays}-day window`;
         document.getElementById('minReporters').textContent = data.minReporters;
         const dt = new Date(data.updatedAt * 1000);
         document.getElementById('updatedLabel').textContent = 'Updated ' + dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-
-        const tbody = document.getElementById('rows');
-        tbody.innerHTML = data.regions.map(r => `
-          <tr>
-            <td>
-              <div class="region-name">
-                ${escapeHTML(r.brandLabel)} ${escapeHTML(r.regionLabel)}
-                ${r.isBeta ? '<span class="beta-tag">Beta</span>' : ''}
-              </div>
-              <div class="activity">${escapeHTML(ACTIVITY_LABEL[r.activity] || '')}</div>
-            </td>
-            <td>${pillHTML(r.status, r.successRate)}</td>
-            <td>${pillHTML(r.operations.login.status, r.operations.login.successRate)}</td>
-            <td>${pillHTML(r.operations.status.status, r.operations.status.successRate)}</td>
-            <td>${pillHTML(r.operations.commands.status, r.operations.commands.successRate)}</td>
-          </tr>
-        `).join('');
+        renderTable();
       } catch (err) {
         document.getElementById('rows').innerHTML =
           `<tr><td colspan="5" style="text-align:center;color:var(--bad);padding:28px">Unable to load status (${escapeHTML(err.message)})</td></tr>`;

@@ -268,5 +268,30 @@ final class RegionalStatusService {
             ]
         )
     }
+
+    static var sampleInsufficientDataSnapshot: RegionalStatusSnapshot {
+        RegionalStatusSnapshot(
+            windowDays: 7,
+            updatedAt: Int64(Date().timeIntervalSince1970) - 60,
+            minReporters: 3,
+            regions: samplePreviewSnapshot.regions.map { entry in
+                RegionalStatusEntry(
+                    brand: entry.brand,
+                    brandLabel: entry.brandLabel,
+                    region: entry.region,
+                    regionLabel: entry.regionLabel,
+                    isBeta: entry.isBeta,
+                    status: .noData,
+                    successRate: nil,
+                    activity: "none",
+                    operations: RegionalOperationsStatus(
+                        login: .init(status: .noData, successRate: nil),
+                        status: .init(status: .noData, successRate: nil),
+                        commands: .init(status: .noData, successRate: nil)
+                    )
+                )
+            }
+        )
+    }
     #endif
 }
