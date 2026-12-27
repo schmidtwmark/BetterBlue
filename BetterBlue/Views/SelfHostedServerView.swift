@@ -302,9 +302,17 @@ struct SelfHostedServerView: View {
         } header: {
             Text("Pair a Self-Hosted Server")
         } footer: {
-            Text(
-                "On first boot, BetterBlueServer prints a one-time bb_pair_ token. Once your first device pairs, that token is disabled and additional devices use a 5-minute invite code generated from an already-paired device."
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                if SelfHostedConfig.normalizeURL(serverURLInput).hasPrefix("http://") {
+                    Text(
+                        "This address uses http://, so your pairing token and automaker sign-in are sent unencrypted. Only use it on a network you trust."
+                    )
+                    .foregroundStyle(.orange)
+                }
+                Text(
+                    "On first boot, BetterBlueServer prints a one-time bb_pair_ token. Once your first device pairs, that token is disabled and additional devices use a 5-minute invite code generated from an already-paired device."
+                )
+            }
         }
     }
 

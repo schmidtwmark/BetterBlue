@@ -263,17 +263,20 @@ enum SelfHostedConfig {
             trimmed.removeLast()
         }
         if !trimmed.contains("://") {
-            let lower = trimmed.lowercased()
-            let hostPart = lower.split(separator: "/", maxSplits: 1).first.map(String.init) ?? lower
-            let isLikelyLocalHTTP = hostPart.hasPrefix("localhost")
-                || hostPart.hasPrefix("127.")
-                || hostPart.hasPrefix("192.168.")
-                || hostPart.hasPrefix("10.")
-                || hostPart.hasPrefix("100.")
-                || hostPart.hasSuffix(".local")
-                || hostPart.contains(".local:")
-                || (hostPart.contains(":") && !hostPart.hasSuffix(":443"))
-            trimmed = (isLikelyLocalHTTP ? "http://" : "https://") + trimmed
+            // Infer the scheme from the host alone, never from the port: only
+            // hosts that can't leave the local network default to cleartext.
+            let authority = trimmed.split(separator: "/", maxSplits: 1).first.map(String.init) ?? trimmed
+            let host: String
+            if authority.hasPrefix("["), let close = authority.firstIndex(of: "]") {
+                host = String(authority[authority.index(after: authority.startIndex)..<close])
+            } else if authority.filter({ $0 == ":" }).count > 1 {
+                // Bare IPv6 literal (e.g. fe80::1): bracket it so the URL parses.
+                host = authority
+                trimmed = "[\(authority)]" + String(trimmed.dropFirst(authority.count))
+            } else {
+                host = authority.split(separator: ":", maxSplits: 1).first.map(String.init) ?? authority
+            }
+            trimmed = (isLocalNetworkHost(host) ? "http://" : "https://") + trimmed
         }
         guard var components = URLComponents(string: trimmed) else {
             return trimmed
@@ -289,6 +292,33 @@ enum SelfHostedConfig {
             result.removeLast()
         }
         return result
+    }
+
+    /// Loopback, RFC 1918, link-local, CGNAT/Tailscale (100.64.0.0/10) and
+    /// mDNS `.local` hosts, judged by parsed address rather than string prefix.
+    private nonisolated static func isLocalNetworkHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased().split(separator: "%", maxSplits: 1).first.map(String.init) ?? ""
+        if host == "localhost" || host.hasSuffix(".local") {
+            return true
+        }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            let b = withUnsafeBytes(of: v4) { Array($0) }
+            switch (b[0], b[1]) {
+            case (127, _), (10, _), (172, 16...31), (192, 168), (169, 254), (100, 64...127):
+                return true
+            default:
+                return false
+            }
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let b = withUnsafeBytes(of: v6) { Array($0) }
+            let isLoopback = b.dropLast().allSatisfy { $0 == 0 } && b[15] == 1
+            let isLinkLocal = b[0] == 0xFE && (b[1] & 0xC0) == 0x80
+            return isLoopback || isLinkLocal
+        }
+        return false
     }
 }
 
