@@ -629,12 +629,15 @@ private func performPresetCommandWithLiveActivity(
     let startedPreset = matchedPreset
         ?? vehicle.safeClimatePresets.first(where: { $0.isSelected })
         ?? vehicle.safeClimatePresets.first
+    let requestedTemperature = startedPreset?.climateOptions.temperature
+        ?? ClimateOptions(preferredUnits: AppSettings.liveTemperatureUnit()).temperature
     let session = await LiveActivityManager.shared.beginCommandProgress(
         for: vehicle,
         kind: .startClimate,
         climatePresetName: presetName,
         climatePresetIcon: presetIcon,
-        climateDurationMinutes: startedPreset?.climateOptions.duration
+        climateDurationMinutes: startedPreset?.climateOptions.duration,
+        climateTemperature: requestedTemperature
     )
     do {
         try await action(vehicle, matchedPreset, account, context)
@@ -686,7 +689,11 @@ private func confirmCommandDirectlyInIntent(
         )
         try? modelContext.save()
         WidgetCenter.shared.reloadAllTimelines()
-        await LiveActivityManager.shared.finishCommandProgress(session, result: .success(()))
+        await LiveActivityManager.shared.finishCommandProgress(
+            session,
+            result: .success(()),
+            updatedVehicleStatus: LiveActivityManager.shared.createStatusFromVehicle(vehicle)
+        )
     } catch {
         await LiveActivityManager.shared.finishCommandProgress(session, result: .failure(error))
     }

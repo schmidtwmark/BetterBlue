@@ -1651,7 +1651,11 @@ struct PersistentVehicleSheet: View {
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
             if !handedOffToServer {
-                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+                await LiveActivityManager.shared.finishCommandProgress(
+                    progressSession,
+                    result: .success(()),
+                    updatedVehicleStatus: LiveActivityManager.shared.createStatusFromVehicle(bbVehicle)
+                )
             }
         } catch {
             if !handedOffToServer {
@@ -1707,7 +1711,11 @@ struct PersistentVehicleSheet: View {
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
             if !handedOffToServer {
-                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+                await LiveActivityManager.shared.finishCommandProgress(
+                    progressSession,
+                    result: .success(()),
+                    updatedVehicleStatus: LiveActivityManager.shared.createStatusFromVehicle(bbVehicle)
+                )
             }
         } catch {
             if !handedOffToServer {
@@ -1741,7 +1749,8 @@ struct PersistentVehicleSheet: View {
             kind: start ? .startClimate : .stopClimate,
             climatePresetName: start ? preset?.name : nil,
             climatePresetIcon: start ? preset?.iconName : nil,
-            climateDurationMinutes: start ? resolvedOptions.duration : nil
+            climateDurationMinutes: start ? resolvedOptions.duration : nil,
+            climateTemperature: start ? resolvedOptions.temperature : nil
         )
         var handedOffToServer = false
         do {
@@ -1773,7 +1782,11 @@ struct PersistentVehicleSheet: View {
             try? context.save()
             WidgetCenter.shared.reloadAllTimelines()
             if !handedOffToServer {
-                await LiveActivityManager.shared.finishCommandProgress(progressSession, result: .success(()))
+                await LiveActivityManager.shared.finishCommandProgress(
+                    progressSession,
+                    result: .success(()),
+                    updatedVehicleStatus: LiveActivityManager.shared.createStatusFromVehicle(bbVehicle)
+                )
             }
         } catch {
             if !handedOffToServer {

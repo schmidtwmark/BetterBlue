@@ -789,7 +789,7 @@ final class LiveActivityManager {
         #endif
     }
 
-    private func createStatusFromVehicle(_ vehicle: BBVehicle) -> VehicleStatus? {
+    func createStatusFromVehicle(_ vehicle: BBVehicle) -> VehicleStatus? {
         guard let location = vehicle.location,
               let lock = vehicle.lockStatus,
               let climate = vehicle.climateStatus else { return nil }
@@ -841,6 +841,7 @@ final class LiveActivityManager {
         let pushStartTask: Task<String?, Never>?
         let climatePresetName: String?
         let climatePresetIcon: String?
+        let climateTemperature: Temperature?
         let selfHostedServerURL: String?
     }
 
@@ -851,7 +852,8 @@ final class LiveActivityManager {
         kind: LiveActivityCommandKind,
         climatePresetName: String? = nil,
         climatePresetIcon: String? = nil,
-        climateDurationMinutes: Int? = nil
+        climateDurationMinutes: Int? = nil,
+        climateTemperature: Temperature? = nil
     ) async -> CommandProgressSession? {
         #if canImport(ActivityKit)
         guard AppSettings.liveLiveActivitiesEnabled() else { return nil }
@@ -859,7 +861,12 @@ final class LiveActivityManager {
 
         let now = Date()
         let snapshot = VehicleSnapshot(vehicle)
-        let status = createStatusFromVehicle(vehicle) ?? fallbackStatus(for: vehicle)
+        var status = createStatusFromVehicle(vehicle) ?? fallbackStatus(for: vehicle)
+        if kind == .startClimate, let climateTemperature {
+            // Avoid flashing the vehicle's stale idle/off temperature (e.g. 62°F)
+            // while starting climate at the user's requested target temperature.
+            status.climateStatus.temperature = climateTemperature
+        }
         let selfHostedServerURL = vehicle.account?.activeSelfHostedServerURL
         let progress = LiveActivityCommandProgress(kind: kind, phase: .inProgress, startedAt: now)
 
@@ -874,6 +881,9 @@ final class LiveActivityManager {
                 updatedState.climatePresetIcon = climatePresetIcon ?? currentState.climatePresetIcon
                 if let climateDurationMinutes {
                     updatedState.climateDurationMinutes = climateDurationMinutes
+                }
+                if let climateTemperature {
+                    updatedState.status.climateStatus.temperature = climateTemperature
                 }
             }
             nonisolated(unsafe) let activity = existing
@@ -893,6 +903,7 @@ final class LiveActivityManager {
                 pushStartTask: nil,
                 climatePresetName: climatePresetName ?? currentState.climatePresetName,
                 climatePresetIcon: climatePresetIcon ?? currentState.climatePresetIcon,
+                climateTemperature: climateTemperature,
                 selfHostedServerURL: selfHostedServerURL
             )
         }
@@ -940,6 +951,7 @@ final class LiveActivityManager {
                 pushStartTask: nil,
                 climatePresetName: climatePresetName,
                 climatePresetIcon: climatePresetIcon,
+                climateTemperature: climateTemperature,
                 selfHostedServerURL: selfHostedServerURL
             )
         } catch {
@@ -974,6 +986,7 @@ final class LiveActivityManager {
                 pushStartTask: pushTask,
                 climatePresetName: climatePresetName,
                 climatePresetIcon: climatePresetIcon,
+                climateTemperature: climateTemperature,
                 selfHostedServerURL: selfHostedServerURL
             )
         }
@@ -1171,6 +1184,11 @@ final class LiveActivityManager {
         var state = activity.content.state.resolved()
         if let updatedVehicleStatus {
             state.status = updatedVehicleStatus
+        }
+        if session.kind == .startClimate,
+           let climateTemperature = session.climateTemperature,
+           updatedVehicleStatus == nil || !state.status.climateStatus.temperature.isPlausibleForDisplay {
+            state.status.climateStatus.temperature = climateTemperature
         }
         state.vehicleName = session.vehicle.displayName
         state.chargingColorName = session.vehicle.chargingColorName
