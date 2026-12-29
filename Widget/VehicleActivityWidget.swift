@@ -668,21 +668,34 @@ private struct ChargingClimateSubstatusView: View {
 /// The footer's time: "Updated 6:39 PM", or once the content is past its
 /// stale date, "Last updated 6:39 PM" behind a clock badge, so a card
 /// that stopped updating doesn't pass for a live one.
+/// When `compact` is true (e.g. alongside a centered Stop button), omits the
+/// leading words so the timestamp never crowds or overlaps the button.
 private struct UpdatedLabel: View {
     let date: Date
     let isStale: Bool
+    var compact: Bool = false
 
     var body: some View {
         HStack(spacing: 3) {
             if isStale {
                 Image(systemName: "clock.badge.exclamationmark")
-                Text("Last updated \(date, style: .time)")
+                if compact {
+                    Text(date, style: .time)
+                } else {
+                    Text("Last updated \(date, style: .time)")
+                }
             } else {
-                Text("Updated \(date, style: .time)")
+                if compact {
+                    Text(date, style: .time)
+                } else {
+                    Text("Updated \(date, style: .time)")
+                }
             }
         }
         .font(.caption2)
         .foregroundColor(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
     }
 }
 
@@ -939,31 +952,27 @@ struct DynamicIslandExpandedContentView: View {
             }
 
             // Unified footer row — keeps identical height and edge alignment across
-            // Starting -> Running transitions while centering Stop in the middle.
+            // Starting -> Running transitions while placing Stop cleanly in the middle
+            // without ever overlapping the vehicle name or timestamp.
             let showStopButton = state.commandProgress == nil && (state.activityType == .climate || state.activityType == .debug)
-            ZStack {
-                HStack(alignment: .center) {
-                    if state.isRefreshing && state.commandProgress == nil {
+            HStack(alignment: .center, spacing: 8) {
+                if state.isRefreshing && state.commandProgress == nil {
+                    HStack(spacing: 4) {
                         ProgressView()
                             .scaleEffect(0.6)
                         Text("Refreshing...")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                        Spacer()
-                    } else {
-                        Text(vehicleDisplayName)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
                             .lineLimit(1)
-                        Spacer()
-                        if let progress = state.commandProgress {
-                            Text(progress.completedAt ?? progress.startedAt, style: .time)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        } else {
-                            UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
-                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(vehicleDisplayName)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if showStopButton {
@@ -981,7 +990,29 @@ struct DynamicIslandExpandedContentView: View {
                         .background(Capsule().fill(Color.red.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(state.isRefreshing)
+                }
+
+                if !(state.isRefreshing && state.commandProgress == nil) {
+                    Group {
+                        if let progress = state.commandProgress {
+                            Text(progress.completedAt ?? progress.startedAt, style: .time)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            UpdatedLabel(
+                                date: state.status.lastUpdated,
+                                isStale: context.isStale,
+                                compact: showStopButton
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                } else if showStopButton {
+                    Spacer(minLength: 0)
+                        .frame(maxWidth: .infinity)
                 }
             }
             .frame(minHeight: 20)
@@ -1353,31 +1384,27 @@ struct VehicleActivityContentView: View {
             }
 
             // Unified footer row — keeps identical height and edge alignment across
-            // Starting -> Running transitions while centering Stop in the middle.
+            // Starting -> Running transitions while placing Stop cleanly in the middle
+            // without ever overlapping the vehicle name or timestamp.
             let showStopButton = state.commandProgress == nil && (state.activityType == .climate || state.activityType == .debug)
-            ZStack {
-                HStack(alignment: .center) {
-                    if state.isRefreshing && state.commandProgress == nil {
+            HStack(alignment: .center, spacing: 8) {
+                if state.isRefreshing && state.commandProgress == nil {
+                    HStack(spacing: 4) {
                         ProgressView()
                             .scaleEffect(0.7)
                         Text("Refreshing...")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                        Spacer()
-                    } else {
-                        Text(vehicleDisplayName)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
                             .lineLimit(1)
-                        Spacer()
-                        if let progress = state.commandProgress {
-                            Text(progress.completedAt ?? progress.startedAt, style: .time)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        } else {
-                            UpdatedLabel(date: state.status.lastUpdated, isStale: context.isStale)
-                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(vehicleDisplayName)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if showStopButton {
@@ -1395,7 +1422,29 @@ struct VehicleActivityContentView: View {
                         .background(Capsule().fill(Color.red.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(state.isRefreshing)
+                }
+
+                if !(state.isRefreshing && state.commandProgress == nil) {
+                    Group {
+                        if let progress = state.commandProgress {
+                            Text(progress.completedAt ?? progress.startedAt, style: .time)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            UpdatedLabel(
+                                date: state.status.lastUpdated,
+                                isStale: context.isStale,
+                                compact: showStopButton
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                } else if showStopButton {
+                    Spacer(minLength: 0)
+                        .frame(maxWidth: .infinity)
                 }
             }
             .frame(minHeight: 20)

@@ -381,21 +381,33 @@ class AppSettings {
     // methods) are explicitly NOT on the main actor. The enclosing
     // type is @MainActor for the Observable property storage.
     nonisolated static func liveDistanceUnit() -> Distance.Units {
-        guard let defaults = UserDefaults(suiteName: appGroupSuiteName),
-              let raw = defaults.string(forKey: distanceUnitKey),
-              let unit = Distance.Units(rawValue: raw) else {
-            return .miles
+        if let defaults = UserDefaults(suiteName: appGroupSuiteName),
+           let raw = defaults.string(forKey: distanceUnitKey),
+           let unit = Distance.Units(rawValue: raw) {
+            return unit
         }
-        return unit
+        #if !targetEnvironment(simulator)
+        if let raw = NSUbiquitousKeyValueStore.default.string(forKey: distanceUnitKey),
+           let unit = Distance.Units(rawValue: raw) {
+            return unit
+        }
+        #endif
+        return .miles
     }
 
     nonisolated static func liveTemperatureUnit() -> Temperature.Units {
-        guard let defaults = UserDefaults(suiteName: appGroupSuiteName),
-              let raw = defaults.string(forKey: temperatureUnitKey),
-              let unit = Temperature.Units(rawValue: raw) else {
-            return .fahrenheit
+        if let defaults = UserDefaults(suiteName: appGroupSuiteName),
+           let raw = defaults.string(forKey: temperatureUnitKey),
+           let unit = Temperature.Units(rawValue: raw) {
+            return unit
         }
-        return unit
+        #if !targetEnvironment(simulator)
+        if let raw = NSUbiquitousKeyValueStore.default.string(forKey: temperatureUnitKey),
+           let unit = Temperature.Units(rawValue: raw) {
+            return unit
+        }
+        #endif
+        return .fahrenheit
     }
 
     nonisolated static func liveWidgetRefreshInterval() -> WidgetRefreshInterval {
@@ -601,18 +613,32 @@ class AppSettings {
         // but UserDefaults is the source of truth for "what this
         // device's main app last saved."
         let savedDistanceUnit = userDefaults.string(forKey: distanceUnitKey)
+            ?? UserDefaults.standard.string(forKey: distanceUnitKey)
             ?? syncStore.string(forKey: distanceUnitKey)
             ?? Distance.Units.miles.rawValue
-        preferredDistanceUnit = Distance.Units(rawValue: savedDistanceUnit) ?? .miles
+        let resolvedDistanceUnit = Distance.Units(rawValue: savedDistanceUnit) ?? .miles
+        preferredDistanceUnit = resolvedDistanceUnit
+        if userDefaults.string(forKey: distanceUnitKey) == nil {
+            userDefaults.set(resolvedDistanceUnit.rawValue, forKey: distanceUnitKey)
+        }
 
         let savedTemperatureUnit = userDefaults.string(forKey: temperatureUnitKey)
+            ?? UserDefaults.standard.string(forKey: temperatureUnitKey)
             ?? syncStore.string(forKey: temperatureUnitKey)
             ?? Temperature.Units.fahrenheit.rawValue
-        preferredTemperatureUnit = Temperature.Units(rawValue: savedTemperatureUnit) ?? .fahrenheit
+        let resolvedTemperatureUnit = Temperature.Units(rawValue: savedTemperatureUnit) ?? .fahrenheit
+        preferredTemperatureUnit = resolvedTemperatureUnit
+        if userDefaults.string(forKey: temperatureUnitKey) == nil {
+            userDefaults.set(resolvedTemperatureUnit.rawValue, forKey: temperatureUnitKey)
+        }
 
-        efficiencyUnitChoice = (userDefaults.string(forKey: efficiencyUnitKey)
+        let resolvedEfficiencyUnit = (userDefaults.string(forKey: efficiencyUnitKey)
             ?? syncStore.string(forKey: efficiencyUnitKey))
             .flatMap(EfficiencyUnit.init(rawValue:))
+        efficiencyUnitChoice = resolvedEfficiencyUnit
+        if userDefaults.string(forKey: efficiencyUnitKey) == nil, let resolvedEfficiencyUnit {
+            userDefaults.set(resolvedEfficiencyUnit.rawValue, forKey: efficiencyUnitKey)
+        }
 
         notificationsEnabled = userDefaults.bool(forKey: notificationsEnabledKey)
 
@@ -647,7 +673,9 @@ class AppSettings {
         if let storedActions = userDefaults.stringArray(forKey: intentAuthRequiredActionsKey) {
             intentAuthRequiredActions = Set(storedActions.compactMap(IntentAuthAction.init(rawValue:)))
         } else if let syncedCSV = syncStore.string(forKey: intentAuthRequiredActionsKey) {
-            intentAuthRequiredActions = Self.parseIntentAuthActions(from: syncedCSV)
+            let parsed = Self.parseIntentAuthActions(from: syncedCSV)
+            intentAuthRequiredActions = parsed
+            userDefaults.set(parsed.map(\.rawValue).sorted(), forKey: intentAuthRequiredActionsKey)
         } else {
             intentAuthRequiredActions = []
         }

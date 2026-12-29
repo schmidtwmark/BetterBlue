@@ -728,23 +728,13 @@ struct LiveActivityGalleryPreviewView: View {
                 )
             }
 
-            ZStack {
-                HStack(alignment: .center) {
-                    Text(state.vehicleName ?? attributes.vehicleName)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if let progress = state.commandProgress {
-                        Text(progress.completedAt ?? progress.startedAt, style: .time)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text("Updated \(state.status.lastUpdated, style: .time)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                }
+            HStack(alignment: .center, spacing: 8) {
+                Text(state.vehicleName ?? attributes.vehicleName)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if showStop {
                     HStack(spacing: 4) {
@@ -756,7 +746,23 @@ struct LiveActivityGalleryPreviewView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3)
                     .background(Capsule().fill(Color.red.opacity(0.16)))
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+
+                Group {
+                    if let progress = state.commandProgress {
+                        Text(progress.completedAt ?? progress.startedAt, style: .time)
+                    } else if showStop {
+                        Text(state.status.lastUpdated, style: .time)
+                    } else {
+                        Text("Updated \(state.status.lastUpdated, style: .time)")
+                    }
+                }
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .frame(minHeight: 20)
         }
